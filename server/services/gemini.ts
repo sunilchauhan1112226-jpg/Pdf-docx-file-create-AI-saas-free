@@ -17,17 +17,36 @@ import type {
 } from '../types/document.ts';
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const MODEL_CHAIN = [
+  'gemini-4-hydrogen',
+  'gemini-2.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+] as const;
 
 let cachedClient: GoogleGenAI | null = null;
-let primaryCooldownUntil = 0;
+const modelCooldownUntil = new Map<string, number>();
+const dailyExhaustedModels = new Set<string>();
 let lastApiCallAt = 0;
 
+function resolveServerGeminiKey(): string | undefined {
+  const raw = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '');
+  if (!cleaned || cleaned === 'MY_GEMINI_API_KEY') {
+    return undefined;
+  }
+  return cleaned;
+}
+
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = resolveServerGeminiKey();
+  if (!apiKey) {
+    const isVercel = process.env.VERCEL === '1';
     throw new GeminiServiceError(
-      'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets and restart the server.',
+      isVercel
+        ? 'GEMINI_API_KEY is not set on Vercel. Add GEMINI_API_KEY in Vercel Project Settings → Environment Variables, then click Redeploy.'
+        : 'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets and restart the server.',
       400,
       'MISSING_API_KEY'
     );
@@ -141,16 +160,28 @@ function isRateLimitError(err: unknown): boolean {
   );
 }
 
+function isDailyQuotaExhausted(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/perday/i.test(raw) || /requests per day/i.test(raw)) {
+    return true;
+  }
+  const retryDelayMatch = raw.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (retryDelayMatch && Number(retryDelayMatch[1]) >= 300) {
+    return true;
+  }
+  return false;
+}
+
 function isTransientError(err: unknown): boolean {
   if (isNonRetryableAuthError(err)) return false;
   if (isRateLimitError(err)) return true;
 
   if (err instanceof GeminiServiceError) {
-    return [500, 502, 503, 504].includes(err.statusCode);
+    return [408, 500, 502, 503, 504].includes(err.statusCode);
   }
 
   const { rawMessage, statusCode, statusText } = extractReadableUpstreamMessage(err);
-  if (statusCode && [500, 502, 503, 504].includes(statusCode)) {
+  if (statusCode && [408, 500, 502, 503, 504].includes(statusCode)) {
     return true;
   }
   const lower = `${rawMessage} ${statusText ?? ''}`.toLowerCase();
@@ -159,6 +190,8 @@ function isTransientError(err: unknown): boolean {
     lower.includes('500') ||
     lower.includes('502') ||
     lower.includes('504') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
     lower.includes('unavailable') ||
     lower.includes('high demand') ||
     lower.includes('overloaded') ||
@@ -176,16 +209,21 @@ function mapUpstreamError(err: unknown): GeminiServiceError {
   const { rawMessage, parsedMessage, statusCode, statusText } = extractReadableUpstreamMessage(err);
   const lower = `${rawMessage} ${statusText ?? ''}`.toLowerCase();
 
+  const secretLocation =
+    process.env.VERCEL === '1'
+      ? 'Vercel Project Settings → Environment Variables (and redeploy)'
+      : 'Settings > Secrets';
+
   if (lower.includes('api_key_invalid') || lower.includes('api key not valid') || statusCode === 400) {
     return new GeminiServiceError(
-      'The Gemini API key appears invalid. Please verify GEMINI_API_KEY in Settings > Secrets.',
+      `The Gemini API key appears invalid. Please verify GEMINI_API_KEY in ${secretLocation}.`,
       400,
       'API_KEY_INVALID'
     );
   }
   if (lower.includes('permission_denied') || statusCode === 403) {
     return new GeminiServiceError(
-      'Permission denied by Gemini API. Check your API key permissions in Settings > Secrets.',
+      `Permission denied by Gemini API. Check your GEMINI_API_KEY permissions in ${secretLocation}.`,
       403,
       'PERMISSION_DENIED'
     );
@@ -220,7 +258,7 @@ function mapUpstreamError(err: unknown): GeminiServiceError {
 }
 
 async function paceApiCalls(): Promise<void> {
-  const minGapMs = process.env.VERCEL === '1' ? 650 : 1300;
+  const minGapMs = process.env.VERCEL === '1' ? 500 : 1000;
   const elapsed = Date.now() - lastApiCallAt;
   if (elapsed < minGapMs) {
     await new Promise((resolve) => setTimeout(resolve, minGapMs - elapsed));
@@ -229,10 +267,54 @@ async function paceApiCalls(): Promise<void> {
 }
 
 function getOrderedCandidates(): string[] {
-  if (Date.now() < primaryCooldownUntil) {
-    return [FALLBACK_MODEL, PRIMARY_MODEL];
+  const now = Date.now();
+  const ready: string[] = [];
+  const cooling: string[] = [];
+  const exhausted: string[] = [];
+
+  for (const model of MODEL_CHAIN) {
+    if (dailyExhaustedModels.has(model)) {
+      const until = modelCooldownUntil.get(model) ?? 0;
+      if (now < until) {
+        exhausted.push(model);
+        continue;
+      }
+      dailyExhaustedModels.delete(model);
+    }
+    const until = modelCooldownUntil.get(model) ?? 0;
+    if (now >= until) {
+      ready.push(model);
+    } else {
+      cooling.push(model);
+    }
   }
-  return [PRIMARY_MODEL, FALLBACK_MODEL];
+  return [...ready, ...cooling, ...exhausted];
+}
+
+function markModelCooldown(modelName: string, durationMs: number): void {
+  modelCooldownUntil.set(modelName, Date.now() + durationMs);
+}
+
+async function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number, modelName: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new GeminiServiceError(
+              `Model ${modelName} timed out after ${Math.round(timeoutMs / 1000)}s.`,
+              504,
+              'UPSTREAM_TIMEOUT'
+            )
+          );
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function withModelFallbackAndRetry<T>(
@@ -240,17 +322,22 @@ async function withModelFallbackAndRetry<T>(
   onStatusUpdate?: (message: string) => void
 ): Promise<T> {
   let lastError: unknown;
-  const candidates = getOrderedCandidates();
   const isServerless = process.env.VERCEL === '1';
+  const callTimeoutMs = isServerless ? 16_000 : 28_000;
+  const maxRounds = 2;
 
-  for (let mIdx = 0; mIdx < candidates.length; mIdx++) {
-    const modelName = candidates[mIdx];
-    const maxAttempts = isServerless ? (mIdx === 0 ? 1 : 2) : mIdx === 0 ? 2 : 3;
+  for (let round = 1; round <= maxRounds; round++) {
+    const candidates = getOrderedCandidates().filter(
+      (m) => round === 1 || !dailyExhaustedModels.has(m)
+    );
+    const activePool = candidates.length > 0 ? candidates : [...MODEL_CHAIN];
+    let sawTransientInRound = false;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let mIdx = 0; mIdx < activePool.length; mIdx++) {
+      const modelName = activePool[mIdx];
       try {
         await paceApiCalls();
-        return await operation(modelName);
+        return await runWithTimeout(operation(modelName), callTimeoutMs, modelName);
       } catch (err) {
         lastError = err;
 
@@ -259,47 +346,48 @@ async function withModelFallbackAndRetry<T>(
         }
 
         const rateLimited = isRateLimitError(err);
+        const dailyExhausted = rateLimited && isDailyQuotaExhausted(err);
         const transient = isTransientError(err);
-        const isLastAttemptForModel = attempt === maxAttempts;
 
-        // On 429 from the first model, immediately try the alternate model (separate RPM quota)
-        if (rateLimited && mIdx < candidates.length - 1) {
-          if (modelName === PRIMARY_MODEL) {
-            primaryCooldownUntil = Date.now() + 180_000;
+        if (dailyExhausted) {
+          dailyExhaustedModels.add(modelName);
+          markModelCooldown(modelName, 30 * 60_000);
+        } else if (rateLimited) {
+          markModelCooldown(modelName, 90_000);
+          sawTransientInRound = true;
+        } else if (transient) {
+          // Keep transient 503 cooldown brief so healthy models recover on the next pass
+          markModelCooldown(modelName, 10_000);
+          sawTransientInRound = true;
+        }
+
+        if (!rateLimited && !transient) {
+          // Non-transient error (e.g., malformed JSON once): try next candidate without long wait
+          if (mIdx < activePool.length - 1) {
+            onStatusUpdate?.(`Retrying step with ${activePool[mIdx + 1]}...`);
+            continue;
           }
-          onStatusUpdate?.('Rate limit reached on primary model; switching to backup Gemini model...');
           break;
         }
 
-        if (!transient && isLastAttemptForModel) {
-          break;
-        }
-
-        if (!isLastAttemptForModel) {
-          let waitMs: number;
-          if (rateLimited) {
-            const delayCap = isServerless ? 8_000 : 18_000;
-            waitMs = extractRetryDelayMs(err) ?? Math.min(delayCap, 6_000 * attempt);
-            const secs = Math.ceil(waitMs / 1000);
-            onStatusUpdate?.(`Rate limit pause; resuming automatically in ${secs}s...`);
-          } else {
-            const backoffCap = isServerless ? 3_000 : 6_000;
-            waitMs = Math.min(backoffCap, 1_000 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 350);
-            onStatusUpdate?.('Model is busy; retrying automatically...');
-          }
-          await new Promise((resolve) => setTimeout(resolve, waitMs));
-          continue;
+        const nextModel = activePool[mIdx + 1];
+        if (nextModel) {
+          onStatusUpdate?.(
+            rateLimited
+              ? `Quota reached on ${modelName}; switching to ${nextModel}...`
+              : `${modelName} is busy; switching to ${nextModel}...`
+          );
         }
       }
     }
 
-    if (modelName === PRIMARY_MODEL && isTransientError(lastError)) {
-      primaryCooldownUntil = Date.now() + 180_000;
+    if (!sawTransientInRound || round === maxRounds) {
+      break;
     }
 
-    if (mIdx < candidates.length - 1 && !isRateLimitError(lastError)) {
-      onStatusUpdate?.('Primary model busy; switching to backup Gemini model...');
-    }
+    const roundWaitMs = isServerless ? 1_200 : 2_000;
+    onStatusUpdate?.('Models experiencing brief traffic spike; retrying healthy backups...');
+    await new Promise((resolve) => setTimeout(resolve, roundWaitMs));
   }
 
   throw mapUpstreamError(lastError);
