@@ -73,6 +73,8 @@ export interface CompiledDocumentResult {
   readingTimeMinutes: number;
   downloadToken: string;
   downloadUrl: string;
+  fileBase64?: string;
+  mimeType?: string;
   generatedAt: string;
 }
 

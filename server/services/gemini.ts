@@ -4,7 +4,6 @@ import {
   normalizeHumanText,
   normalizeSentenceCaseHeading,
 } from '../prompts/humanizerPrompt.ts';
-import { auditParagraphForAiPatterns } from './humanizerEngine.ts';
 import type {
   DiagramKind,
   DocumentBlueprint,
@@ -19,9 +18,10 @@ import type {
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
-const MODEL_CANDIDATES = [PRIMARY_MODEL, FALLBACK_MODEL] as const;
 
 let cachedClient: GoogleGenAI | null = null;
+let primaryCooldownUntil = 0;
+let lastApiCallAt = 0;
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -92,6 +92,25 @@ function extractReadableUpstreamMessage(err: unknown): {
   return { rawMessage, parsedMessage, statusCode, statusText };
 }
 
+function extractRetryDelayMs(err: unknown): number | null {
+  const raw = err instanceof Error ? err.message : String(err);
+  const retryDelayMatch = raw.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (retryDelayMatch) {
+    const secs = Number(retryDelayMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(25_000, Math.max(2_500, Math.ceil(secs * 1000)));
+    }
+  }
+  const textMatch = raw.match(/retry in\s+(\d+(?:\.\d+)?)\s*s/i);
+  if (textMatch) {
+    const secs = Number(textMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(25_000, Math.max(2_500, Math.ceil(secs * 1000)));
+    }
+  }
+  return null;
+}
+
 function isNonRetryableAuthError(err: unknown): boolean {
   if (err instanceof GeminiServiceError) {
     return err.statusCode === 400 || err.statusCode === 401 || err.statusCode === 403;
@@ -109,30 +128,41 @@ function isNonRetryableAuthError(err: unknown): boolean {
   );
 }
 
+function isRateLimitError(err: unknown): boolean {
+  if (err instanceof GeminiServiceError) return err.statusCode === 429;
+  const { rawMessage, statusCode, statusText } = extractReadableUpstreamMessage(err);
+  const lower = `${rawMessage} ${statusText ?? ''}`.toLowerCase();
+  return (
+    statusCode === 429 ||
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota')
+  );
+}
+
 function isTransientError(err: unknown): boolean {
   if (isNonRetryableAuthError(err)) return false;
+  if (isRateLimitError(err)) return true;
 
   if (err instanceof GeminiServiceError) {
-    return [429, 500, 502, 503, 504].includes(err.statusCode);
+    return [500, 502, 503, 504].includes(err.statusCode);
   }
 
   const { rawMessage, statusCode, statusText } = extractReadableUpstreamMessage(err);
-  if (statusCode && [429, 500, 502, 503, 504].includes(statusCode)) {
+  if (statusCode && [500, 502, 503, 504].includes(statusCode)) {
     return true;
   }
   const lower = `${rawMessage} ${statusText ?? ''}`.toLowerCase();
   return (
     lower.includes('503') ||
-    lower.includes('429') ||
     lower.includes('500') ||
     lower.includes('502') ||
     lower.includes('504') ||
     lower.includes('unavailable') ||
     lower.includes('high demand') ||
     lower.includes('overloaded') ||
-    lower.includes('resource_exhausted') ||
     lower.includes('deadline_exceeded') ||
-    lower.includes('rate limit') ||
     lower.includes('econnreset') ||
     lower.includes('etimedout') ||
     lower.includes('fetch failed') ||
@@ -160,9 +190,9 @@ function mapUpstreamError(err: unknown): GeminiServiceError {
       'PERMISSION_DENIED'
     );
   }
-  if (lower.includes('resource_exhausted') || statusCode === 429 || lower.includes('quota')) {
+  if (isRateLimitError(err)) {
     return new GeminiServiceError(
-      'Gemini API rate limit or quota reached. Please wait a moment and try again.',
+      'Gemini API rate limit reached. Wait ~20 seconds and click Try Again.',
       429,
       'RESOURCE_EXHAUSTED'
     );
@@ -189,7 +219,14 @@ function mapUpstreamError(err: unknown): GeminiServiceError {
   );
 }
 
-let primaryCooldownUntil = 0;
+async function paceApiCalls(): Promise<void> {
+  const minGapMs = process.env.VERCEL === '1' ? 650 : 1300;
+  const elapsed = Date.now() - lastApiCallAt;
+  if (elapsed < minGapMs) {
+    await new Promise((resolve) => setTimeout(resolve, minGapMs - elapsed));
+  }
+  lastApiCallAt = Date.now();
+}
 
 function getOrderedCandidates(): string[] {
   if (Date.now() < primaryCooldownUntil) {
@@ -204,13 +241,15 @@ async function withModelFallbackAndRetry<T>(
 ): Promise<T> {
   let lastError: unknown;
   const candidates = getOrderedCandidates();
+  const isServerless = process.env.VERCEL === '1';
 
   for (let mIdx = 0; mIdx < candidates.length; mIdx++) {
     const modelName = candidates[mIdx];
-    const maxAttempts = mIdx === 0 ? 2 : 4;
+    const maxAttempts = isServerless ? (mIdx === 0 ? 1 : 2) : mIdx === 0 ? 2 : 3;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
+        await paceApiCalls();
         return await operation(modelName);
       } catch (err) {
         lastError = err;
@@ -219,17 +258,36 @@ async function withModelFallbackAndRetry<T>(
           throw mapUpstreamError(err);
         }
 
+        const rateLimited = isRateLimitError(err);
         const transient = isTransientError(err);
         const isLastAttemptForModel = attempt === maxAttempts;
+
+        // On 429 from the first model, immediately try the alternate model (separate RPM quota)
+        if (rateLimited && mIdx < candidates.length - 1) {
+          if (modelName === PRIMARY_MODEL) {
+            primaryCooldownUntil = Date.now() + 180_000;
+          }
+          onStatusUpdate?.('Rate limit reached on primary model; switching to backup Gemini model...');
+          break;
+        }
 
         if (!transient && isLastAttemptForModel) {
           break;
         }
 
         if (!isLastAttemptForModel) {
-          const backoffMs = Math.min(6000, 1000 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 450);
-          onStatusUpdate?.('Model is busy; retrying automatically...');
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          let waitMs: number;
+          if (rateLimited) {
+            const delayCap = isServerless ? 8_000 : 18_000;
+            waitMs = extractRetryDelayMs(err) ?? Math.min(delayCap, 6_000 * attempt);
+            const secs = Math.ceil(waitMs / 1000);
+            onStatusUpdate?.(`Rate limit pause; resuming automatically in ${secs}s...`);
+          } else {
+            const backoffCap = isServerless ? 3_000 : 6_000;
+            waitMs = Math.min(backoffCap, 1_000 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 350);
+            onStatusUpdate?.('Model is busy; retrying automatically...');
+          }
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
           continue;
         }
       }
@@ -239,8 +297,8 @@ async function withModelFallbackAndRetry<T>(
       primaryCooldownUntil = Date.now() + 180_000;
     }
 
-    if (mIdx < candidates.length - 1) {
-      onStatusUpdate?.('Primary model experiencing high demand; switching to backup Gemini model...');
+    if (mIdx < candidates.length - 1 && !isRateLimitError(lastError)) {
+      onStatusUpdate?.('Primary model busy; switching to backup Gemini model...');
     }
   }
 
@@ -278,24 +336,22 @@ export function computePageBudget(targetPages: number, includeDiagrams: boolean)
   const clampedPages = Math.min(15, Math.max(2, Math.round(targetPages)));
   const bodyPages = clampedPages - 1;
 
+  // Cap diagrams cleanly at 3 max so visual synthesis fits in a single API call
   const diagramCount = !includeDiagrams
     ? 0
     : clampedPages <= 3
     ? 1
-    : clampedPages <= 6
+    : clampedPages <= 7
     ? 2
-    : clampedPages <= 10
-    ? 3
-    : 4;
+    : 3;
 
   const sectionCount =
     clampedPages === 2
       ? 3
       : clampedPages === 3
       ? 4
-      : Math.min(13, Math.max(4, Math.round(clampedPages * 0.85) + 1));
+      : Math.min(11, Math.max(4, Math.round(clampedPages * 0.8) + 1));
 
-  // Roughly 345 words per body page; each embedded diagram occupies ~135 words of vertical space
   const rawWordTarget = Math.max(300, bodyPages * 345 - diagramCount * 135);
   const wordsPerSection = Math.max(115, Math.round(rawWordTarget / sectionCount));
   const paragraphsPerSection = wordsPerSection < 170 ? 2 : wordsPerSection < 290 ? 3 : 4;
@@ -318,6 +374,207 @@ const BLUEPRINT_DESCRIPTIONS: Record<DocumentBlueprint, string> = {
   'case-study': 'Deep operational case study detailing baseline problem, interventions, measurable outcomes, and lessons learned.',
   'executive-whitepaper': 'Decision-ready whitepaper analyzing market mechanics, system requirements, risk governance, and execution roadmap.',
 };
+
+export interface DraftedDocumentBundle {
+  title: string;
+  subtitle: string;
+  executiveSummary: string;
+  coverVisualConcept: string;
+  chapters: PlannedChapter[];
+  sections: Array<{ heading: string; paragraphs: string[] }>;
+}
+
+function normalizeDiagramAssignment(
+  chapters: Array<{
+    heading: string;
+    focusPoints?: string[];
+    includeDiagram?: boolean;
+    diagramKind?: string;
+    diagramBrief?: string;
+    diagramCaption?: string;
+  }>,
+  budget: PageBudgetPlan
+): PlannedChapter[] {
+  let assignedDiagrams = 0;
+  return chapters.slice(0, budget.sectionCount).map((ch, idx) => {
+    const canPlace =
+      budget.diagramCount > 0 &&
+      assignedDiagrams < budget.diagramCount &&
+      (ch.includeDiagram || (idx > 0 && idx < chapters.length - 1));
+
+    if (ch.includeDiagram && assignedDiagrams < budget.diagramCount) {
+      assignedDiagrams++;
+      return {
+        heading: normalizeSentenceCaseHeading(ch.heading),
+        focusPoints: Array.isArray(ch.focusPoints) ? ch.focusPoints : [],
+        includeDiagram: true,
+        diagramKind: (['architecture', 'flowchart', 'timeline', 'comparison', 'data-chart'].includes(
+          String(ch.diagramKind)
+        )
+          ? ch.diagramKind
+          : 'architecture') as DiagramKind,
+        diagramBrief: ch.diagramBrief || `Visual diagram illustrating ${ch.heading}`,
+        diagramCaption: ch.diagramCaption || ch.heading,
+      };
+    }
+
+    if (canPlace && chapters.length - idx <= budget.diagramCount - assignedDiagrams) {
+      assignedDiagrams++;
+      return {
+        heading: normalizeSentenceCaseHeading(ch.heading),
+        focusPoints: Array.isArray(ch.focusPoints) ? ch.focusPoints : [],
+        includeDiagram: true,
+        diagramKind: 'flowchart',
+        diagramBrief: `Process flow illustrating ${ch.heading}`,
+        diagramCaption: ch.heading,
+      };
+    }
+
+    return {
+      heading: normalizeSentenceCaseHeading(ch.heading),
+      focusPoints: Array.isArray(ch.focusPoints) ? ch.focusPoints : [],
+      includeDiagram: false,
+    };
+  });
+}
+
+/**
+ * Generates the outline and full draft.
+ * Uses 1 single API call for <= 8 pages to preserve RPM quota,
+ * and 1 outline + up to 2 chapter batches for 9-15 pages.
+ */
+export async function draftDocumentComplete(
+  req: GenerateDocumentRequest,
+  budget: PageBudgetPlan,
+  onStatusUpdate?: (message: string) => void
+): Promise<DraftedDocumentBundle> {
+  const ai = getGeminiClient();
+
+  if (budget.targetPages <= 8) {
+    onStatusUpdate?.(
+      `Drafting ${budget.sectionCount}-chapter manuscript for ~${budget.targetPages} pages...`
+    );
+
+    return withModelFallbackAndRetry(async (modelName) => {
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: [
+          `Project Title: ${req.title}`,
+          `Document Blueprint: ${req.blueprint} (${BLUEPRINT_DESCRIPTIONS[req.blueprint]})`,
+          `Target Tone: ${req.tone}`,
+          `Target Audience: ${req.audience}`,
+          `Target Length: ${budget.targetPages} total pages (${budget.sectionCount} chapters, ${budget.paragraphsPerSection} paragraphs per chapter, ~${budget.wordsPerSection} words per chapter).`,
+          `Diagrams Requested: Mark ${budget.diagramCount} middle chapter(s) with includeDiagram: true and supply concrete diagramKind, diagramBrief, and diagramCaption.`,
+          req.customInstructions ? `Custom User Focus / Constraints: ${req.customInstructions}` : '',
+          '',
+          'Core Project Description:',
+          req.description,
+          '',
+          `Produce the complete ${budget.sectionCount}-chapter document in one structured response. Every chapter must have ${budget.paragraphsPerSection} substantive plain-prose paragraphs (~${budget.wordsPerSection} words each). The final chapter must cover concrete next steps or unresolved trade-offs without upbeat filler.`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        config: {
+          ...(modelName === PRIMARY_MODEL
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          systemInstruction:
+            'You are a principal domain specialist writing a multi-page publication. Produce clean, concrete prose paragraphs without markdown bullets, bold markers, or emojis.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              subtitle: { type: Type.STRING },
+              executiveSummary: { type: Type.STRING },
+              coverVisualConcept: { type: Type.STRING },
+              sections: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    heading: { type: Type.STRING },
+                    paragraphs: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                    includeDiagram: { type: Type.BOOLEAN },
+                    diagramKind: { type: Type.STRING },
+                    diagramBrief: { type: Type.STRING },
+                    diagramCaption: { type: Type.STRING },
+                  },
+                  required: ['heading', 'paragraphs', 'includeDiagram'],
+                },
+              },
+            },
+            required: ['title', 'subtitle', 'executiveSummary', 'coverVisualConcept', 'sections'],
+          },
+        },
+      });
+
+      const parsed = safeJsonParse<{
+        title: string;
+        subtitle: string;
+        executiveSummary: string;
+        coverVisualConcept: string;
+        sections: Array<{
+          heading: string;
+          paragraphs: string[];
+          includeDiagram: boolean;
+          diagramKind?: string;
+          diagramBrief?: string;
+          diagramCaption?: string;
+        }>;
+      }>(response.text, 'unified drafting');
+
+      if (!Array.isArray(parsed.sections) || parsed.sections.length === 0) {
+        throw new GeminiServiceError('Drafting returned zero chapters.', 502, 'EMPTY_SECTIONS');
+      }
+
+      const validSections = parsed.sections.filter(
+        (s) => s && typeof s.heading === 'string' && Array.isArray(s.paragraphs) && s.paragraphs.length > 0
+      );
+      const chapters = normalizeDiagramAssignment(validSections, budget);
+
+      return {
+        title: (parsed.title || req.title).trim(),
+        subtitle: (parsed.subtitle || '').trim(),
+        executiveSummary: (parsed.executiveSummary || '').trim(),
+        coverVisualConcept: (parsed.coverVisualConcept || req.title).trim(),
+        chapters,
+        sections: validSections.slice(0, budget.sectionCount).map((s, idx) => ({
+          heading: chapters[idx]?.heading ?? normalizeSentenceCaseHeading(s.heading),
+          paragraphs: s.paragraphs,
+        })),
+      };
+    }, onStatusUpdate);
+  }
+
+  // Long-form path (9-15 pages): Outline + batched chapter drafting
+  onStatusUpdate?.(`Planning ${budget.sectionCount}-chapter outline for ${budget.targetPages} pages...`);
+  const plan = await planDocumentOutline(req, budget, onStatusUpdate);
+
+  const batchSize = 6;
+  const draftedSections: Array<{ heading: string; paragraphs: string[] }> = [];
+  const totalBatches = Math.ceil(plan.chapters.length / batchSize);
+
+  for (let i = 0; i < plan.chapters.length; i += batchSize) {
+    const batchIdx = Math.floor(i / batchSize) + 1;
+    onStatusUpdate?.(`Drafting chapter batch ${batchIdx} of ${totalBatches}...`);
+    const batch = plan.chapters.slice(i, i + batchSize);
+    const drafted = await draftChapterBatch(req, plan, batch, budget, onStatusUpdate);
+    draftedSections.push(...drafted);
+  }
+
+  return {
+    title: plan.title,
+    subtitle: plan.subtitle,
+    executiveSummary: plan.executiveSummary,
+    coverVisualConcept: plan.coverVisualConcept,
+    chapters: plan.chapters,
+    sections: draftedSections,
+  };
+}
 
 export async function planDocumentOutline(
   req: GenerateDocumentRequest,
@@ -342,8 +599,7 @@ export async function planDocumentOutline(
         req.description,
         '',
         `Design a sharp, non-repetitive ${budget.sectionCount}-chapter outline tailored strictly to this project.`,
-        `Mark exactly ${budget.diagramCount} distinct middle chapters with includeDiagram: true (and provide concrete diagramKind, diagramBrief, and diagramCaption for those).`,
-        'The final chapter MUST be a substantive, grounded conclusion and concrete next steps (never generic upbeat filler).',
+        `Mark exactly ${budget.diagramCount} distinct middle chapters with includeDiagram: true.`,
       ]
         .filter(Boolean)
         .join('\n'),
@@ -352,7 +608,7 @@ export async function planDocumentOutline(
           ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
           : {}),
         systemInstruction:
-          'You are an editorial director planning a multi-page publication. Produce a precise JSON outline with exact chapter count, concrete chapter focus points, and realistic technical/analytical diagram briefs.',
+          'You are an editorial director planning a multi-page publication. Produce a precise JSON outline with exact chapter count, concrete chapter focus points, and diagram briefs.',
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -372,10 +628,7 @@ export async function planDocumentOutline(
                     items: { type: Type.STRING },
                   },
                   includeDiagram: { type: Type.BOOLEAN },
-                  diagramKind: {
-                    type: Type.STRING,
-                    description: 'One of: architecture, flowchart, timeline, comparison, data-chart',
-                  },
+                  diagramKind: { type: Type.STRING },
                   diagramBrief: { type: Type.STRING },
                   diagramCaption: { type: Type.STRING },
                 },
@@ -393,55 +646,12 @@ export async function planDocumentOutline(
       throw new GeminiServiceError('Outline planning produced zero chapters.', 502, 'EMPTY_OUTLINE');
     }
 
-    // Enforce exact diagram count cap
-    let assignedDiagrams = 0;
-    const normalizedChapters: PlannedChapter[] = parsed.chapters.slice(0, budget.sectionCount).map((ch, idx) => {
-      const canPlaceDiagram =
-        budget.diagramCount > 0 &&
-        assignedDiagrams < budget.diagramCount &&
-        (ch.includeDiagram || (idx > 0 && idx < parsed.chapters.length - 1));
-
-      if (ch.includeDiagram && assignedDiagrams < budget.diagramCount) {
-        assignedDiagrams++;
-        return {
-          heading: normalizeSentenceCaseHeading(ch.heading),
-          focusPoints: Array.isArray(ch.focusPoints) ? ch.focusPoints : [],
-          includeDiagram: true,
-          diagramKind: (['architecture', 'flowchart', 'timeline', 'comparison', 'data-chart'].includes(
-            String(ch.diagramKind)
-          )
-            ? ch.diagramKind
-            : 'architecture') as DiagramKind,
-          diagramBrief: ch.diagramBrief || `Visual diagram illustrating ${ch.heading}`,
-          diagramCaption: ch.diagramCaption || ch.heading,
-        };
-      }
-
-      if (canPlaceDiagram && parsed.chapters.length - idx <= budget.diagramCount - assignedDiagrams) {
-        assignedDiagrams++;
-        return {
-          heading: normalizeSentenceCaseHeading(ch.heading),
-          focusPoints: Array.isArray(ch.focusPoints) ? ch.focusPoints : [],
-          includeDiagram: true,
-          diagramKind: 'flowchart',
-          diagramBrief: `Process flow illustrating ${ch.heading}`,
-          diagramCaption: ch.heading,
-        };
-      }
-
-      return {
-        heading: normalizeSentenceCaseHeading(ch.heading),
-        focusPoints: Array.isArray(ch.focusPoints) ? ch.focusPoints : [],
-        includeDiagram: false,
-      };
-    });
-
     return {
       title: (parsed.title || req.title).trim(),
       subtitle: (parsed.subtitle || '').trim(),
       executiveSummary: (parsed.executiveSummary || '').trim(),
       coverVisualConcept: (parsed.coverVisualConcept || req.title).trim(),
-      chapters: normalizedChapters,
+      chapters: normalizeDiagramAssignment(parsed.chapters, budget),
     };
   }, onStatusUpdate);
 }
@@ -466,7 +676,6 @@ export async function draftChapterBatch(
         '',
         `Write ONLY the following ${batch.length} chapter(s) in full depth.`,
         `Each chapter must contain ${budget.paragraphsPerSection} substantive paragraphs totaling roughly ${budget.wordsPerSection} words per chapter.`,
-        'Be concrete, specific to this project, and avoid repeating points from other chapters.',
         '',
         JSON.stringify(
           batch.map((c) => ({
@@ -483,7 +692,7 @@ export async function draftChapterBatch(
           ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
           : {}),
         systemInstruction:
-          'You are a domain specialist drafting full chapters for a multi-page publication. Write clean, direct prose paragraphs without markdown bullets, bold markers, or emojis. Hit the requested word depth accurately.',
+          'You are a domain specialist drafting chapters for a multi-page publication. Write clean prose paragraphs without markdown bullets, bold markers, or emojis.',
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -535,8 +744,8 @@ export async function humanizeDocumentBatched(
   const ai = getGeminiClient();
   const systemPrompt = buildHumanizerSystemPrompt(tone, audience);
 
-  // Split sections into batches of up to 5 chapters and run sequentially to prevent API burst 503s
-  const chunkSize = 5;
+  // Batch up to 8 chapters in 1 single API call to preserve RPM quota
+  const chunkSize = 8;
   const batches: Array<Array<{ heading: string; paragraphs: string[] }>> = [];
   for (let i = 0; i < sections.length; i += chunkSize) {
     batches.push(sections.slice(i, i + chunkSize));
@@ -552,9 +761,7 @@ export async function humanizeDocumentBatched(
   for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
     const batch = batches[batchIdx];
     if (batches.length > 1) {
-      onStatusUpdate?.(
-        `Humanizing section batch ${batchIdx + 1} of ${batches.length}...`
-      );
+      onStatusUpdate?.(`Humanizing batch ${batchIdx + 1} of ${batches.length}...`);
     }
     const res = await withModelFallbackAndRetry(async (modelName) => {
       const includeMeta = batchIdx === 0;
@@ -562,8 +769,8 @@ export async function humanizeDocumentBatched(
         model: modelName,
         contents: [
           'Rewrite and humanize these document sections so they read completely naturally and score under 10% on AI writing detectors.',
-          'Preserve every concrete fact, mechanism, number, and project detail, and keep roughly the same total word count (do not shrink sections into short summaries).',
-          'Aggressively vary sentence lengths (mix 5-word observations with 20-word explanations). Remove every banned AI word, trailing -ing clause, em dash, rule-of-three triplet, and formulaic transition.',
+          'Preserve every concrete fact, mechanism, number, and project detail, and keep roughly the same total word count.',
+          'Aggressively vary sentence lengths (mix 5-word observations with 20-word explanations). Eliminate every banned AI word, trailing -ing clause, em dash, rule-of-three triplet, and formulaic transition.',
           '',
           JSON.stringify({
             ...(includeMeta ? { subtitle, executiveSummary } : {}),
@@ -614,16 +821,16 @@ export async function humanizeDocumentBatched(
         executiveSummary?: string;
         sections: Array<{ heading: string; paragraphs: string[] }>;
         changesSummary: string[];
-      }>(response.text, 'humanization batch');
+      }>(response.text, 'humanization');
     }, onStatusUpdate);
 
     batchResults.push(res);
   }
 
-  let finalSubtitle = normalizeHumanText(batchResults[0]?.subtitle || subtitle);
-  let finalSummary = normalizeHumanText(batchResults[0]?.executiveSummary || executiveSummary);
+  const finalSubtitle = normalizeHumanText(batchResults[0]?.subtitle || subtitle);
+  const finalSummary = normalizeHumanText(batchResults[0]?.executiveSummary || executiveSummary);
 
-  let mergedSections: DocumentSection[] = batchResults
+  const mergedSections: DocumentSection[] = batchResults
     .flatMap((res) => res.sections ?? [])
     .map((sec) => ({
       heading: normalizeSentenceCaseHeading(sec.heading),
@@ -633,17 +840,6 @@ export async function humanizeDocumentBatched(
     }))
     .filter((s) => s.paragraphs.length > 0);
 
-  // Pass B: Audit every paragraph deterministically and run a targeted polish ONLY on flagged paragraphs
-  const flaggedItems: Array<{ sIdx: number; pIdx: number; text: string; issues: string[] }> = [];
-  mergedSections.forEach((sec, sIdx) => {
-    sec.paragraphs.forEach((para, pIdx) => {
-      const audit = auditParagraphForAiPatterns(para);
-      if (audit.flagged) {
-        flaggedItems.push({ sIdx, pIdx, text: para, issues: audit.hitLabels });
-      }
-    });
-  });
-
   const collectedChanges = new Set<string>();
   for (const res of batchResults) {
     for (const note of res.changesSummary ?? []) {
@@ -651,75 +847,6 @@ export async function humanizeDocumentBatched(
       if (cleanNote) collectedChanges.add(cleanNote);
     }
   }
-
-  if (flaggedItems.length > 0) {
-    onStatusUpdate?.(
-      `Polishing ${flaggedItems.length} flagged paragraph(s) to eliminate residual AI tells...`
-    );
-
-    try {
-      const polishResult = await withModelFallbackAndRetry(async (modelName) => {
-        const response = await ai.models.generateContent({
-          model: modelName,
-          contents: [
-            'Rewrite each flagged paragraph below to completely eliminate the listed AI-pattern issues while keeping all facts intact and varying sentence rhythm sharply.',
-            '',
-            JSON.stringify(
-              flaggedItems.map((item, idx) => ({
-                id: idx,
-                detectedIssues: item.issues,
-                paragraph: item.text,
-              }))
-            ),
-          ].join('\n'),
-          config: {
-            ...(modelName === PRIMARY_MODEL
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
-            systemInstruction: systemPrompt,
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                rewrites: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      id: { type: Type.INTEGER },
-                      paragraph: { type: Type.STRING },
-                    },
-                    required: ['id', 'paragraph'],
-                  },
-                },
-              },
-              required: ['rewrites'],
-            },
-          },
-        });
-
-        return safeJsonParse<{ rewrites: Array<{ id: number; paragraph: string }> }>(
-          response.text,
-          'targeted humanizer polish'
-        );
-      });
-
-      for (const rw of polishResult.rewrites ?? []) {
-        const target = flaggedItems[rw.id];
-        if (target && typeof rw.paragraph === 'string' && rw.paragraph.trim()) {
-          mergedSections[target.sIdx].paragraphs[target.pIdx] = normalizeHumanText(rw.paragraph);
-        }
-      }
-      collectedChanges.add(
-        `Targeted audit pass rewrote ${flaggedItems.length} paragraph(s) flagged for residual AI patterns.`
-      );
-    } catch {
-      // Deterministic normalizer already scrubbed high-frequency fillers; keep clean prose
-    }
-  }
-
-  finalSubtitle = normalizeHumanText(finalSubtitle);
-  finalSummary = normalizeHumanText(finalSummary);
 
   return {
     subtitle: finalSubtitle,
@@ -785,89 +912,105 @@ const THEME_PALETTES: Record<DocumentTheme, { primary: string; accent: string; b
   monograph: { primary: '#1E293B', accent: '#0F766E', bg: '#F8FAFC', muted: '#475569' },
 };
 
-export async function generateEditorialCoverSvg(
-  title: string,
-  visualConcept: string,
-  theme: DocumentTheme,
-  onStatusUpdate?: (message: string) => void
-): Promise<string> {
-  const ai = getGeminiClient();
-  const palette = THEME_PALETTES[theme];
-
-  return withModelFallbackAndRetry(async (modelName) => {
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: [
-        `Create a museum-grade editorial cover illustration in pure SVG for a publication titled "${title}".`,
-        `Visual concept: ${visualConcept}`,
-        '',
-        'Strict rules:',
-        '- Output ONLY raw SVG markup from <svg ...> to </svg>.',
-        '- Exact attributes: viewBox="0 0 1200 720" width="1200" height="720" xmlns="http://www.w3.org/2000/svg".',
-        '- ZERO <text>, <tspan>, <script>, <foreignObject>, or <image> tags.',
-        `- Use a cohesive palette anchored on ${palette.primary} (ink), ${palette.accent} (accent), ${palette.bg} (paper), and ${palette.muted} (secondary).`,
-        '- Combine layered geometric forms, fine architectural grids, subtle linear gradients, and clean curves with generous negative space.',
-      ].join('\n'),
-      config: {
-        ...(modelName === PRIMARY_MODEL
-          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-          : {}),
-        systemInstruction:
-          'You are a print book cover illustrator creating clean geometric vector art in SVG. Return only valid standalone SVG markup with zero markdown fences and zero text tags.',
-      },
-    });
-
-    const raw = (response.text ?? '').trim();
-    const match = raw.match(/<svg[\s\S]*<\/svg>/i);
-    if (!match) {
-      throw new GeminiServiceError('Cover illustration did not return valid SVG markup.', 502, 'INVALID_SVG');
-    }
-    return match[0];
-  }, onStatusUpdate);
+export interface VisualArtworkBundle {
+  coverSvg?: string;
+  diagrams: Array<{ sectionIndex: number; svg: string }>;
 }
 
-export async function generateSectionDiagramSvg(
-  documentTitle: string,
-  chapterHeading: string,
-  diagramKind: DiagramKind,
-  diagramBrief: string,
-  theme: DocumentTheme,
-  onStatusUpdate?: (message: string) => void
-): Promise<string> {
+/**
+ * Generates both the cover illustration SVG (if needed) and all inline chapter diagram SVGs
+ * in ONE single structured API call to prevent RPM rate-limit exhaustion.
+ */
+export async function generateCoverAndDiagramsInSingleCall(params: {
+  title: string;
+  visualConcept: string;
+  theme: DocumentTheme;
+  needCoverSvg: boolean;
+  diagramRequests: Array<{
+    sectionIndex: number;
+    heading: string;
+    kind: DiagramKind;
+    brief: string;
+  }>;
+  onStatusUpdate?: (message: string) => void;
+}): Promise<VisualArtworkBundle> {
+  if (!params.needCoverSvg && params.diagramRequests.length === 0) {
+    return { diagrams: [] };
+  }
+
   const ai = getGeminiClient();
-  const palette = THEME_PALETTES[theme];
+  const palette = THEME_PALETTES[params.theme];
 
   return withModelFallbackAndRetry(async (modelName) => {
+    const promptLines = [
+      `Publication Title: "${params.title}"`,
+      `Palette: ink ${palette.primary}, accent ${palette.accent}, paper ${palette.bg}, muted ${palette.muted}.`,
+      '',
+    ];
+
+    if (params.needCoverSvg) {
+      promptLines.push(
+        '1) coverSvg:',
+        `- Visual concept: ${params.visualConcept}`,
+        '- Standalone SVG with viewBox="0 0 1200 720" width="1200" height="720" xmlns="http://www.w3.org/2000/svg".',
+        '- ZERO <text>, <tspan>, <script>, <foreignObject>, or <image> tags. Use layered geometric shapes, curves, and gradients.',
+        ''
+      );
+    }
+
+    if (params.diagramRequests.length > 0) {
+      promptLines.push(
+        '2) diagrams (one entry per requested sectionIndex):',
+        '- Each diagram must be standalone SVG with viewBox="0 0 1120 560" width="1120" height="560" xmlns="http://www.w3.org/2000/svg".',
+        '- Start with <rect width="1120" height="560" fill="#FFFFFF"/>, use crisp rounded boxes (rx="8"), connectors, or chart bars inside x: 40..1080 and y: 40..520.',
+        '- Every <text> label must use font-family="Liberation Sans, DejaVu Sans, sans-serif" with short 2-5 word labels.',
+        '- ZERO <script>, <foreignObject>, or <image> tags.',
+        JSON.stringify(params.diagramRequests)
+      );
+    }
+
     const response = await ai.models.generateContent({
       model: modelName,
-      contents: [
-        `Design a clean, publication-grade ${diagramKind} diagram in pure SVG for the chapter "${chapterHeading}" of "${documentTitle}".`,
-        `Diagram brief: ${diagramBrief}`,
-        '',
-        'Strict layout & SVG rules:',
-        '- Output ONLY raw SVG markup from <svg ...> to </svg>.',
-        '- Exact canvas: viewBox="0 0 1120 560" width="1120" height="560" xmlns="http://www.w3.org/2000/svg".',
-        `- Start with a clean crisp background <rect width="1120" height="560" fill="#FFFFFF"/> and subtle border.`,
-        `- Palette: primary ${palette.primary}, accent ${palette.accent}, light tint #F1F5F9, border #CBD5E1, muted text ${palette.muted}.`,
-        '- Use crisp boxes (rx="8"), directional arrows/connectors with markers or clean polylines, or clean bar/timeline tracks depending on the diagram kind.',
-        '- Every <text> label MUST use font-family="Liberation Sans, DejaVu Sans, sans-serif", concise labels (2-5 words max per node so text never overflows boxes!), and comfortable padding inside boxes.',
-        '- Keep all coordinates strictly inside x: 40..1080 and y: 40..520 so nothing is clipped.',
-        '- ZERO <script>, <foreignObject>, or <image> tags.',
-      ].join('\n'),
+      contents: promptLines.join('\n'),
       config: {
         ...(modelName === PRIMARY_MODEL
           ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
           : {}),
         systemInstruction:
-          'You are an information designer creating crisp technical and editorial diagrams in SVG. Ensure zero overlapping labels, generous spacing, and valid standalone SVG.',
+          'You are an editorial illustrator and information designer returning clean standalone SVG strings inside JSON.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            ...(params.needCoverSvg
+              ? {
+                  coverSvg: {
+                    type: Type.STRING,
+                    description: 'Valid standalone <svg ...>...</svg> string for the cover.',
+                  },
+                }
+              : {}),
+            diagrams: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  sectionIndex: { type: Type.INTEGER },
+                  svg: { type: Type.STRING },
+                },
+                required: ['sectionIndex', 'svg'],
+              },
+            },
+          },
+          required: params.needCoverSvg ? ['coverSvg', 'diagrams'] : ['diagrams'],
+        },
       },
     });
 
-    const raw = (response.text ?? '').trim();
-    const match = raw.match(/<svg[\s\S]*<\/svg>/i);
-    if (!match) {
-      throw new GeminiServiceError('Diagram generator did not return valid SVG markup.', 502, 'INVALID_DIAGRAM_SVG');
-    }
-    return match[0];
-  }, onStatusUpdate);
+    const parsed = safeJsonParse<VisualArtworkBundle>(response.text, 'visual artwork');
+    return {
+      coverSvg: parsed.coverSvg,
+      diagrams: Array.isArray(parsed.diagrams) ? parsed.diagrams : [],
+    };
+  }, params.onStatusUpdate);
 }

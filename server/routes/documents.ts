@@ -13,18 +13,17 @@ import {
 } from '../services/documentCompiler.ts';
 import {
   computePageBudget,
-  draftChapterBatch,
+  draftDocumentComplete,
   GeminiServiceError,
-  generateEditorialCoverSvg,
-  generateSectionDiagramSvg,
+  generateCoverAndDiagramsInSingleCall,
   humanizeDocumentBatched,
   humanizeRawText,
-  planDocumentOutline,
 } from '../services/gemini.ts';
 import { computeHumanizerMetrics } from '../services/humanizerEngine.ts';
 import type {
   CompiledDocumentResult,
   CoverMode,
+  DiagramKind,
   DocumentBlueprint,
   DocumentSection,
   DocumentTheme,
@@ -172,6 +171,7 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   let aborted = false;
@@ -189,69 +189,36 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
   keepalive.unref();
 
   try {
-    // Stage 1: Outline Planning + Chapter Batch Drafting
+    // Stage 1: Outline + Drafting (1 call for <=8 pages)
     const budget = computePageBudget(payload.targetPages, payload.includeDiagrams);
     emitStage(
       res,
       'drafting',
-      `Planning ${budget.sectionCount}-chapter outline for a ${budget.targetPages}-page document...`
+      `Drafting ${budget.sectionCount}-chapter manuscript for ~${budget.targetPages} pages...`
     );
 
-    const plan = await planDocumentOutline(payload, budget, (msg) =>
+    const draftedBundle = await draftDocumentComplete(payload, budget, (msg) =>
       emitStage(res, 'drafting', msg)
     );
     if (aborted) return;
 
-    emitStage(
-      res,
-      'drafting',
-      `Drafting ${plan.chapters.length} chapters (~${budget.totalBodyWords.toLocaleString()} words)...`
-    );
-
-    const batchSize = 5;
-    const chapterBatches = [];
-    for (let i = 0; i < plan.chapters.length; i += batchSize) {
-      chapterBatches.push(plan.chapters.slice(i, i + batchSize));
-    }
-
-    const draftedSections: Array<{ heading: string; paragraphs: string[] }> = [];
-    for (let bIdx = 0; bIdx < chapterBatches.length; bIdx++) {
-      if (aborted) return;
-      if (chapterBatches.length > 1) {
-        emitStage(
-          res,
-          'drafting',
-          `Drafting chapter batch ${bIdx + 1} of ${chapterBatches.length}...`
-        );
-      }
-      const drafted = await draftChapterBatch(
-        payload,
-        plan,
-        chapterBatches[bIdx],
-        budget,
-        (msg) => emitStage(res, 'drafting', msg)
-      );
-      draftedSections.push(...drafted);
-    }
-    if (aborted) return;
-
-    // Stage 2: Humanization Pass (Humanizer v2.1.1 + Targeted Audit Rewrite)
+    // Stage 2: Humanizer v2.1.1 Pass (1 call for <=8 chapters)
     emitStage(
       res,
       'humanizing',
       'Removing AI patterns, varying sentence burstiness, and polishing voice...'
     );
     const humanized = await humanizeDocumentBatched(
-      plan.subtitle,
-      plan.executiveSummary,
-      draftedSections,
+      draftedBundle.subtitle,
+      draftedBundle.executiveSummary,
+      draftedBundle.sections,
       payload.tone,
       payload.audience,
       (msg) => emitStage(res, 'humanizing', msg)
     );
     if (aborted) return;
 
-    // Stage 3: Cover Artwork & Optional Inline Chapter Diagrams
+    // Stage 3: Cover Artwork & Optional Inline Chapter Diagrams (1 single call)
     emitStage(
       res,
       'cover',
@@ -260,58 +227,67 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
         : 'Designing custom cover illustration and chapter figures...'
     );
 
-    let processedCover: ProcessedCoverImage;
-    if (payload.coverMode === 'upload' && payload.uploadedCoverDataUrl) {
-      processedCover = await processUploadedCoverImage(payload.uploadedCoverDataUrl);
-    } else {
-      const svgMarkup = await generateEditorialCoverSvg(
-        plan.title,
-        plan.coverVisualConcept,
-        payload.theme,
-        (msg) => emitStage(res, 'cover', msg)
-      );
-      processedCover = await rasterizeCoverSvg(svgMarkup);
-    }
-    if (aborted) return;
-
     const finalSections: DocumentSection[] = humanized.sections.map((sec) => ({
       heading: sec.heading,
       paragraphs: sec.paragraphs,
     }));
 
-    if (payload.includeDiagrams) {
-      const diagramJobs = plan.chapters
-        .map((ch, idx) => ({ ch, idx }))
-        .filter(({ ch, idx }) => ch.includeDiagram && finalSections[idx]);
+    const diagramRequests: Array<{
+      sectionIndex: number;
+      heading: string;
+      kind: DiagramKind;
+      brief: string;
+    }> = [];
 
-      for (let dIdx = 0; dIdx < diagramJobs.length; dIdx++) {
-        if (aborted) return;
-        const { ch, idx } = diagramJobs[dIdx];
-        emitStage(
-          res,
-          'cover',
-          `Generating inline technical diagram ${dIdx + 1} of ${diagramJobs.length}...`
-        );
-        try {
-          const diagramSvg = await generateSectionDiagramSvg(
-            plan.title,
-            finalSections[idx].heading,
-            ch.diagramKind ?? 'architecture',
-            ch.diagramBrief || `Visual diagram for ${finalSections[idx].heading}`,
-            payload.theme
-          );
-          const raster = await rasterizeDiagramSvg(diagramSvg);
-          finalSections[idx].diagram = {
-            title: finalSections[idx].heading,
-            caption: ch.diagramCaption || finalSections[idx].heading,
+    if (payload.includeDiagrams) {
+      draftedBundle.chapters.forEach((ch, idx) => {
+        if (ch.includeDiagram && finalSections[idx]) {
+          diagramRequests.push({
+            sectionIndex: idx,
+            heading: finalSections[idx].heading,
             kind: ch.diagramKind ?? 'architecture',
-            dataUrl: raster.dataUrl,
-            width: raster.width,
-            height: raster.height,
-          };
-        } catch {
-          // Skip individual diagram if SVG fails to rasterize cleanly
+            brief: ch.diagramBrief || `Visual diagram for ${finalSections[idx].heading}`,
+          });
         }
+      });
+    }
+
+    const needCoverSvg = payload.coverMode !== 'upload';
+    const visualBundle = await generateCoverAndDiagramsInSingleCall({
+      title: draftedBundle.title,
+      visualConcept: draftedBundle.coverVisualConcept,
+      theme: payload.theme,
+      needCoverSvg,
+      diagramRequests,
+      onStatusUpdate: (msg) => emitStage(res, 'cover', msg),
+    });
+    if (aborted) return;
+
+    let processedCover: ProcessedCoverImage;
+    if (payload.coverMode === 'upload' && payload.uploadedCoverDataUrl) {
+      processedCover = await processUploadedCoverImage(payload.uploadedCoverDataUrl);
+    } else if (visualBundle.coverSvg) {
+      processedCover = await rasterizeCoverSvg(visualBundle.coverSvg);
+    } else {
+      throw new GeminiServiceError('Cover illustration did not return valid SVG markup.', 502, 'INVALID_SVG');
+    }
+
+    for (const diag of visualBundle.diagrams) {
+      const targetSec = finalSections[diag.sectionIndex];
+      const chapterMeta = draftedBundle.chapters[diag.sectionIndex];
+      if (!targetSec || !diag.svg) continue;
+      try {
+        const raster = await rasterizeDiagramSvg(diag.svg);
+        targetSec.diagram = {
+          title: targetSec.heading,
+          caption: chapterMeta?.diagramCaption || targetSec.heading,
+          kind: chapterMeta?.diagramKind ?? 'architecture',
+          dataUrl: raster.dataUrl,
+          width: raster.width,
+          height: raster.height,
+        };
+      } catch {
+        // Skip individual diagram if SVG fails to rasterize cleanly
       }
     }
     if (aborted) return;
@@ -336,7 +312,7 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
     });
 
     const tempRecord = await compileAndStoreTempFile({
-      title: plan.title,
+      title: draftedBundle.title,
       subtitle: humanized.subtitle,
       authorName: payload.authorName,
       blueprint: payload.blueprint,
@@ -355,7 +331,7 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
     }
 
     const result: CompiledDocumentResult = {
-      title: plan.title,
+      title: draftedBundle.title,
       subtitle: humanized.subtitle,
       authorName: payload.authorName,
       blueprint: payload.blueprint,
@@ -376,6 +352,9 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
       readingTimeMinutes: humanizerMetrics.readingTimeMinutes,
       downloadToken: tempRecord.token,
       downloadUrl: `/api/documents/download/${tempRecord.token}`,
+      ...(tempRecord.inlineBase64
+        ? { fileBase64: tempRecord.inlineBase64, mimeType: tempRecord.mimeType }
+        : {}),
       generatedAt: generatedDateLabel,
     };
 
@@ -503,6 +482,9 @@ documentsRouter.post('/documents/export', async (req: Request, res: Response) =>
       pageCount: record.pageCount,
       downloadToken: record.token,
       downloadUrl: `/api/documents/download/${record.token}`,
+      ...(record.inlineBase64
+        ? { fileBase64: record.inlineBase64, mimeType: record.mimeType }
+        : {}),
     });
   } catch (err) {
     const status = err instanceof GeminiServiceError ? err.statusCode : 500;

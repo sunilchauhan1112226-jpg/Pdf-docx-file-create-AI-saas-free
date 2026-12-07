@@ -23,6 +23,11 @@ async function startServer(): Promise<void> {
 
   app.use('/api', documentsRouter);
 
+  // Ensure unknown /api/* routes return structured JSON 404 instead of SPA HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Handle payload-too-large and malformed JSON cleanly
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
@@ -36,21 +41,28 @@ async function startServer(): Promise<void> {
     next(err);
   });
 
+  const distDir = path.resolve(__dirname, 'dist');
+  let mountedViteDev = false;
+
   if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
-      app.get('*', (_req: Request, res: Response) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
       });
+      app.use(vite.middlewares);
+      mountedViteDev = true;
+    } catch {
+      mountedViteDev = false;
     }
+  }
+
+  if (!mountedViteDev && fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
   }
 
   // Final Express error handler

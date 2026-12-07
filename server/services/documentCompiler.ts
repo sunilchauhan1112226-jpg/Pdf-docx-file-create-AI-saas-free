@@ -35,6 +35,7 @@ interface TempExportRecord {
   mimeType: string;
   sizeBytes: number;
   pageCount?: number;
+  inlineBase64?: string;
   createdAt: number;
 }
 
@@ -734,7 +735,7 @@ export async function compileDocxBuffer(input: CompileInput): Promise<Buffer> {
 }
 
 export async function compileAndStoreTempFile(input: CompileInput): Promise<TempExportRecord> {
-  ensureTempDir();
+  const isServerless = process.env.VERCEL === '1';
 
   let fileBuffer: Buffer;
   let pageCount: number | undefined;
@@ -752,12 +753,26 @@ export async function compileAndStoreTempFile(input: CompileInput): Promise<Temp
   const fileName = `${slug}.${input.format}`;
   const filePath = assertSafeTempPath(path.join(TEMP_DIR, `${token}.${input.format}`));
 
-  await fs.promises.writeFile(filePath, fileBuffer);
-
   const mimeType =
     input.format === 'docx'
       ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
       : 'application/pdf';
+
+  if (isServerless) {
+    return {
+      token,
+      filePath,
+      fileName,
+      mimeType,
+      sizeBytes: fileBuffer.length,
+      pageCount,
+      inlineBase64: fileBuffer.toString('base64'),
+      createdAt: Date.now(),
+    };
+  }
+
+  ensureTempDir();
+  await fs.promises.writeFile(filePath, fileBuffer);
 
   const record: TempExportRecord = {
     token,

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, Copy, Download, FileText, Loader2, RefreshCw } from 'lucide-react';
 import { motion } from 'motion/react';
+import { apiUrl, readApiErrorMessage } from '../lib/api';
 import type {
   CachedExportBlob,
   CompiledDocumentResult,
@@ -83,7 +84,7 @@ export function DocumentPreview({
     setActionError(null);
     setRehumanizingIndex(index);
     try {
-      const response = await fetch('/api/humanize', {
+      const response = await fetch(apiUrl('/api/humanize'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -92,13 +93,15 @@ export function DocumentPreview({
           audience: document.audience,
         }),
       });
+      if (!response.ok) {
+        throw new Error(await readApiErrorMessage(response, 'Could not refine section'));
+      }
       const payload = (await response.json()) as {
         humanizedText?: string;
         changesSummary?: string[];
-        error?: string;
       };
-      if (!response.ok || !payload.humanizedText) {
-        throw new Error(payload.error || 'Could not refine section.');
+      if (!payload.humanizedText) {
+        throw new Error('Could not refine section.');
       }
 
       const nextParagraphs = payload.humanizedText

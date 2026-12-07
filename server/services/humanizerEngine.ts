@@ -55,7 +55,7 @@ export function auditParagraphForAiPatterns(paragraph: string): ParagraphAuditRe
   }
 
   return {
-    flagged: score >= 4,
+    flagged: score >= 2,
     hitLabels,
     score,
   };

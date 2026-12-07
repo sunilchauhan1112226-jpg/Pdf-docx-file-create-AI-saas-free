@@ -128,7 +128,33 @@ export function normalizeHumanText(input: string): string {
     .replace(/\bIt is worth noting that\s+/gi, '')
     .replace(/\bhas the ability to\b/g, 'can')
     .replace(/\bhave the ability to\b/g, 'can')
-    .replace(/^(Additionally|Furthermore|Moreover),\s+/gm, '')
+    .replace(/(^|[.!?]\s+)(?:Additionally|Furthermore|Moreover),\s+/g, '$1')
+    .replace(/\bserves as\b/gi, 'is')
+    .replace(/\bstands as\b/gi, 'is')
+    .replace(/\butiliz(?:e|es|ed|ing)\b/gi, (m) =>
+      m.toLowerCase().endsWith('ing')
+        ? 'using'
+        : m.toLowerCase().endsWith('ed')
+        ? 'used'
+        : m.toLowerCase().endsWith('s')
+        ? 'uses'
+        : 'use'
+    )
+    .replace(/\bleverag(?:e|es|ed|ing)\b/gi, (m) =>
+      m.toLowerCase().endsWith('ing')
+        ? 'using'
+        : m.toLowerCase().endsWith('ed')
+        ? 'used'
+        : m.toLowerCase().endsWith('s')
+        ? 'uses'
+        : 'use'
+    )
+    .replace(/\bseamless\b/gi, 'smooth')
+    .replace(/\bseamlessly\b/gi, 'smoothly')
+    .replace(/\brobust\b/gi, 'reliable')
+    .replace(/\bcrucial\b/gi, 'important')
+    .replace(/\bpivotal\b/gi, 'central')
+    .replace(/\bdelve(?:s|d|ing)?\s+into\b/gi, 'examine')
     .replace(/\s{2,}/g, ' ')
     .replace(/ ,/g, ',')
     .trim();

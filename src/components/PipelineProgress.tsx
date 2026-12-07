@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Check, Circle, Loader2 } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { PipelineProgressState, PipelineStage } from '../types/document';
@@ -16,17 +17,17 @@ const STAGES: StageDescriptor[] = [
   {
     id: 'drafting',
     label: 'Drafting content',
-    detail: 'Structuring outline and writing domain-grounded body sections',
+    detail: 'Planning chapter structure and writing domain-grounded body sections',
   },
   {
     id: 'humanizing',
     label: 'Humanizing text',
-    detail: 'Removing AI clichés, varying cadence, and sharpening voice',
+    detail: 'Removing AI clichés, varying sentence cadence, and polishing voice',
   },
   {
     id: 'cover',
     label: 'Designing cover',
-    detail: 'Generating or optimizing cover artwork at print resolution',
+    detail: 'Creating cover artwork and inline technical figures at print resolution',
   },
   {
     id: 'compiling',
@@ -43,8 +44,31 @@ const STAGE_ORDER: Record<PipelineStage, number> = {
   complete: 4,
 };
 
+const STAGE_PERCENT: Record<PipelineStage, number> = {
+  drafting: 22,
+  humanizing: 52,
+  cover: 76,
+  compiling: 92,
+  complete: 100,
+};
+
+function formatElapsed(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
 export function PipelineProgress({ progress }: PipelineProgressProps) {
   const currentIndex = STAGE_ORDER[progress.stage] ?? 0;
+  const percent = STAGE_PERCENT[progress.stage] ?? 20;
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   return (
     <motion.div
@@ -54,11 +78,23 @@ export function PipelineProgress({ progress }: PipelineProgressProps) {
       className="bg-white border border-slate-200 rounded-xl p-6 lg:p-8 flex flex-col gap-6"
     >
       <div className="border-b border-slate-100 pb-4">
-        <p className="text-xs font-medium text-blue-600 mb-1">Active Generation</p>
+        <div className="flex items-center justify-between gap-4 mb-1">
+          <p className="text-xs font-medium text-blue-600">Active Generation</p>
+          <span className="font-mono text-xs tabular-nums text-slate-400">
+            {formatElapsed(elapsedSeconds)}
+          </span>
+        </div>
         <h3 className="font-serif text-xl font-semibold text-slate-900">
           Preparing your document
         </h3>
         <p className="mt-1 text-sm text-slate-600">{progress.message}</p>
+
+        <div className="mt-4 h-1 w-full overflow-hidden rounded-full bg-slate-100">
+          <div
+            className="h-full bg-blue-600 transition-all duration-500 ease-out"
+            style={{ width: `${percent}%` }}
+          />
+        </div>
       </div>
 
       <ol className="flex flex-col divide-y divide-slate-100">

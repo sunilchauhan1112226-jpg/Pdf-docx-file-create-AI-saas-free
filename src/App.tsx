@@ -5,6 +5,7 @@ import { DocumentPreview } from './components/DocumentPreview';
 import { PipelineProgress } from './components/PipelineProgress';
 import { ProjectForm } from './components/ProjectForm';
 import { TopNav } from './components/TopNav';
+import { apiUrl, readApiErrorMessage } from './lib/api';
 import type {
   CachedExportBlob,
   CompiledDocumentResult,
@@ -113,7 +114,7 @@ export default function App() {
     });
 
     try {
-      const response = await fetch('/api/documents/generate', {
+      const response = await fetch(apiUrl('/api/documents/generate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -135,8 +136,8 @@ export default function App() {
       });
 
       if (!response.ok) {
-        const errBody = (await response.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || `Request failed with status ${response.status}.`);
+        const message = await readApiErrorMessage(response, 'Document generation request failed');
+        throw new Error(message);
       }
 
       if (!response.body) {
@@ -225,6 +226,15 @@ export default function App() {
     }
   }
 
+  function base64ToBlob(base64: string, mimeType: string): Blob {
+    const binary = window.atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mimeType });
+  }
+
   function triggerBrowserDownload(blobUrl: string, fileName: string) {
     const anchor = window.document.createElement('a');
     anchor.href = blobUrl;
@@ -246,10 +256,12 @@ export default function App() {
     let downloadUrl = result.downloadUrl;
     let fileName = result.fileName;
     let fileSizeBytes = result.fileSizeBytes;
+    let fileBase64 = targetFormat === result.format && !isManuscriptEdited ? result.fileBase64 : undefined;
+    let mimeType = targetFormat === result.format && !isManuscriptEdited ? result.mimeType : undefined;
 
     // Re-compile via /api/documents/export if switching format or after inline section edits
     if (targetFormat !== result.format || isManuscriptEdited || existingCache) {
-      const exportRes = await fetch('/api/documents/export', {
+      const exportRes = await fetch(apiUrl('/api/documents/export'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -264,27 +276,41 @@ export default function App() {
           format: targetFormat,
         }),
       });
+      if (!exportRes.ok) {
+        throw new Error(await readApiErrorMessage(exportRes, 'Could not compile document export'));
+      }
       const exportPayload = (await exportRes.json()) as {
         downloadUrl?: string;
         fileName?: string;
         fileSizeBytes?: number;
-        error?: string;
+        fileBase64?: string;
+        mimeType?: string;
       };
-      if (!exportRes.ok || !exportPayload.downloadUrl || !exportPayload.fileName) {
-        throw new Error(exportPayload.error || 'Could not compile document export.');
+      if ((!exportPayload.downloadUrl && !exportPayload.fileBase64) || !exportPayload.fileName) {
+        throw new Error('Could not compile document export.');
       }
-      downloadUrl = exportPayload.downloadUrl;
+      downloadUrl = exportPayload.downloadUrl ?? downloadUrl;
       fileName = exportPayload.fileName;
       fileSizeBytes = exportPayload.fileSizeBytes ?? result.fileSizeBytes;
+      fileBase64 = exportPayload.fileBase64;
+      mimeType = exportPayload.mimeType;
     }
 
-    const fileRes = await fetch(downloadUrl);
-    if (!fileRes.ok) {
-      const errJson = (await fileRes.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errJson.error || 'Failed to download compiled file.');
+    let blob: Blob;
+    if (fileBase64) {
+      const resolvedMime =
+        mimeType ||
+        (targetFormat === 'docx'
+          ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          : 'application/pdf');
+      blob = base64ToBlob(fileBase64, resolvedMime);
+    } else {
+      const fileRes = await fetch(apiUrl(downloadUrl));
+      if (!fileRes.ok) {
+        throw new Error(await readApiErrorMessage(fileRes, 'Failed to download compiled file'));
+      }
+      blob = await fileRes.blob();
     }
-
-    const blob = await fileRes.blob();
     const blobUrl = URL.createObjectURL(blob);
 
     setCachedExports((prev) => {
