@@ -51,7 +51,16 @@ export interface HumanizerMetrics {
   readingTimeMinutes: number;
 }
 
-export interface CompiledDocumentResult {
+export interface AcademicMetadata {
+  submittedBy?: string;
+  submittedTo?: string;
+  classGrade?: string;
+  subject?: string;
+  rollNumber?: string;
+  submissionDate?: string;
+}
+
+export interface CompiledDocumentResult extends AcademicMetadata {
   title: string;
   subtitle: string;
   authorName?: string;

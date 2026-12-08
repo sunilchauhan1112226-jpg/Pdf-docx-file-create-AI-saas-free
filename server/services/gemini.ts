@@ -28,6 +28,11 @@ let cachedClient: GoogleGenAI | null = null;
 const modelCooldownUntil = new Map<string, number>();
 const dailyExhaustedModels = new Set<string>();
 let lastApiCallAt = 0;
+let lastSuccessfulModel: string | undefined;
+
+export function getLastSuccessfulModel(): string | undefined {
+  return lastSuccessfulModel;
+}
 
 function resolveServerGeminiKey(): string | undefined {
   const raw = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
@@ -266,7 +271,7 @@ async function paceApiCalls(): Promise<void> {
   lastApiCallAt = Date.now();
 }
 
-function getOrderedCandidates(): string[] {
+function getOrderedCandidates(preferredModel?: string): string[] {
   const now = Date.now();
   const ready: string[] = [];
   const cooling: string[] = [];
@@ -288,7 +293,16 @@ function getOrderedCandidates(): string[] {
       cooling.push(model);
     }
   }
-  return [...ready, ...cooling, ...exhausted];
+
+  const ordered = [...ready, ...cooling, ...exhausted];
+  if (
+    preferredModel &&
+    (MODEL_CHAIN as readonly string[]).includes(preferredModel) &&
+    ready.includes(preferredModel)
+  ) {
+    return [preferredModel, ...ordered.filter((m) => m !== preferredModel)];
+  }
+  return ordered;
 }
 
 function markModelCooldown(modelName: string, durationMs: number): void {
@@ -319,15 +333,16 @@ async function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number, modelNa
 
 async function withModelFallbackAndRetry<T>(
   operation: (modelName: string) => Promise<T>,
-  onStatusUpdate?: (message: string) => void
+  onStatusUpdate?: (message: string) => void,
+  preferredModel?: string
 ): Promise<T> {
   let lastError: unknown;
   const isServerless = process.env.VERCEL === '1';
-  const callTimeoutMs = isServerless ? 16_000 : 28_000;
+  const callTimeoutMs = isServerless ? 24_000 : 32_000;
   const maxRounds = 2;
 
   for (let round = 1; round <= maxRounds; round++) {
-    const candidates = getOrderedCandidates().filter(
+    const candidates = getOrderedCandidates(preferredModel).filter(
       (m) => round === 1 || !dailyExhaustedModels.has(m)
     );
     const activePool = candidates.length > 0 ? candidates : [...MODEL_CHAIN];
@@ -337,7 +352,9 @@ async function withModelFallbackAndRetry<T>(
       const modelName = activePool[mIdx];
       try {
         await paceApiCalls();
-        return await runWithTimeout(operation(modelName), callTimeoutMs, modelName);
+        const result = await runWithTimeout(operation(modelName), callTimeoutMs, modelName);
+        lastSuccessfulModel = modelName;
+        return result;
       } catch (err) {
         lastError = err;
 
@@ -424,25 +441,25 @@ export function computePageBudget(targetPages: number, includeDiagrams: boolean)
   const clampedPages = Math.min(15, Math.max(2, Math.round(targetPages)));
   const bodyPages = clampedPages - 1;
 
-  // Cap diagrams cleanly at 3 max so visual synthesis fits in a single API call
+  // Roughly 1 relevant image per 1 to 2 pages (multi-image engine)
   const diagramCount = !includeDiagrams
     ? 0
-    : clampedPages <= 3
+    : clampedPages === 2
     ? 1
-    : clampedPages <= 7
-    ? 2
-    : 3;
+    : Math.min(6, Math.max(1, Math.round(bodyPages * 0.55)));
 
+  // Section count matches body pages so each body page covers 1 focused section without congestion
   const sectionCount =
     clampedPages === 2
-      ? 3
+      ? 2
       : clampedPages === 3
-      ? 4
-      : Math.min(11, Math.max(4, Math.round(clampedPages * 0.8) + 1));
+      ? 2
+      : Math.min(10, Math.max(3, bodyPages));
 
-  const rawWordTarget = Math.max(300, bodyPages * 345 - diagramCount * 135);
-  const wordsPerSection = Math.max(115, Math.round(rawWordTarget / sectionCount));
-  const paragraphsPerSection = wordsPerSection < 170 ? 2 : wordsPerSection < 290 ? 3 : 4;
+  // Pacing calibrated for ~350-420 words per clean body page, reduced by ~120 words per diagram
+  const rawWordTarget = Math.max(220, bodyPages * 350 - diagramCount * 120);
+  const wordsPerSection = Math.max(90, Math.round(rawWordTarget / sectionCount));
+  const paragraphsPerSection = wordsPerSection < 140 ? 2 : wordsPerSection < 260 ? 3 : 4;
 
   return {
     targetPages: clampedPages,
@@ -534,7 +551,8 @@ function normalizeDiagramAssignment(
 export async function draftDocumentComplete(
   req: GenerateDocumentRequest,
   budget: PageBudgetPlan,
-  onStatusUpdate?: (message: string) => void
+  onStatusUpdate?: (message: string) => void,
+  preferredModel?: string
 ): Promise<DraftedDocumentBundle> {
   const ai = getGeminiClient();
 
@@ -543,104 +561,117 @@ export async function draftDocumentComplete(
       `Drafting ${budget.sectionCount}-chapter manuscript for ~${budget.targetPages} pages...`
     );
 
-    return withModelFallbackAndRetry(async (modelName) => {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: [
-          `Project Title: ${req.title}`,
-          `Document Blueprint: ${req.blueprint} (${BLUEPRINT_DESCRIPTIONS[req.blueprint]})`,
-          `Target Tone: ${req.tone}`,
-          `Target Audience: ${req.audience}`,
-          `Target Length: ${budget.targetPages} total pages (${budget.sectionCount} chapters, ${budget.paragraphsPerSection} paragraphs per chapter, ~${budget.wordsPerSection} words per chapter).`,
-          `Diagrams Requested: Mark ${budget.diagramCount} middle chapter(s) with includeDiagram: true and supply concrete diagramKind, diagramBrief, and diagramCaption.`,
-          req.customInstructions ? `Custom User Focus / Constraints: ${req.customInstructions}` : '',
-          '',
-          'Core Project Description:',
-          req.description,
-          '',
-          `Produce the complete ${budget.sectionCount}-chapter document in one structured response. Every chapter must have ${budget.paragraphsPerSection} substantive plain-prose paragraphs (~${budget.wordsPerSection} words each). The final chapter must cover concrete next steps or unresolved trade-offs without upbeat filler.`,
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        config: {
-          ...(modelName === PRIMARY_MODEL
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : {}),
-          systemInstruction:
-            'You are a principal domain specialist writing a multi-page publication. Produce clean, concrete prose paragraphs without markdown bullets, bold markers, or emojis.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING },
-              subtitle: { type: Type.STRING },
-              executiveSummary: { type: Type.STRING },
-              coverVisualConcept: { type: Type.STRING },
-              sections: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    heading: { type: Type.STRING },
-                    paragraphs: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
+    return withModelFallbackAndRetry(
+      async (modelName) => {
+        const response = await ai.models.generateContent({
+          model: modelName,
+          contents: [
+            `Project Title: ${req.title}`,
+            `Document Blueprint: ${req.blueprint} (${BLUEPRINT_DESCRIPTIONS[req.blueprint]})`,
+            `Target Tone: ${req.tone}`,
+            `Target Audience: ${req.audience}`,
+            req.submittedBy ? `Submitted By: ${req.submittedBy}` : '',
+            req.submittedTo ? `Submitted To: ${req.submittedTo}` : '',
+            req.subject ? `Subject: ${req.subject}` : '',
+            req.classGrade ? `Class / Grade: ${req.classGrade}` : '',
+            req.rollNumber ? `Roll No. / ID: ${req.rollNumber}` : '',
+            req.submissionDate ? `Date: ${req.submissionDate}` : '',
+            `Target Length: EXACTLY ${budget.targetPages} total pages (${budget.sectionCount} chapters, ${budget.paragraphsPerSection} paragraphs per chapter, ~${budget.wordsPerSection} words per chapter).`,
+            `Multi-Visual Figures: Mark ${budget.diagramCount} chapter(s) with includeDiagram: true. For each figure specify diagramKind ('architecture' | 'flowchart' | 'timeline' | 'comparison' | 'data-chart'), descriptive diagramBrief specifying layout and labels, and diagramCaption.`,
+            req.customInstructions ? `Custom User Focus / Constraints: ${req.customInstructions}` : '',
+            '',
+            'Core Project Description:',
+            req.description,
+            '',
+            `Architectural layout requirements:`,
+            `- Paragraph Limit: Keep every paragraph strictly to 3-4 lines maximum. Never write walls of text.`,
+            `- Visual Variety: Emphasize key principles with structured takeaways, numbered flows, and analytical comparisons.`,
+            `- Perfect Density: Produce ${budget.sectionCount} chapters calibrated for ~${budget.wordsPerSection} words per chapter so pages are neither congested nor empty.`,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          config: {
+            ...(modelName === PRIMARY_MODEL
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            systemInstruction:
+              'You are an expert Academic Assignment & Document Architect. Produce visually balanced, richly detailed, and strictly formatted publications. Keep paragraphs strictly to 3-4 lines max without markdown bullets, bold markers, or emojis in plain text outputs.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                subtitle: { type: Type.STRING },
+                executiveSummary: { type: Type.STRING },
+                coverVisualConcept: { type: Type.STRING },
+                sections: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      heading: { type: Type.STRING },
+                      paragraphs: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      includeDiagram: { type: Type.BOOLEAN },
+                      diagramKind: { type: Type.STRING },
+                      diagramBrief: { type: Type.STRING },
+                      diagramCaption: { type: Type.STRING },
                     },
-                    includeDiagram: { type: Type.BOOLEAN },
-                    diagramKind: { type: Type.STRING },
-                    diagramBrief: { type: Type.STRING },
-                    diagramCaption: { type: Type.STRING },
+                    required: ['heading', 'paragraphs', 'includeDiagram'],
                   },
-                  required: ['heading', 'paragraphs', 'includeDiagram'],
                 },
               },
+              required: ['title', 'subtitle', 'executiveSummary', 'coverVisualConcept', 'sections'],
             },
-            required: ['title', 'subtitle', 'executiveSummary', 'coverVisualConcept', 'sections'],
           },
-        },
-      });
+        });
 
-      const parsed = safeJsonParse<{
-        title: string;
-        subtitle: string;
-        executiveSummary: string;
-        coverVisualConcept: string;
-        sections: Array<{
-          heading: string;
-          paragraphs: string[];
-          includeDiagram: boolean;
-          diagramKind?: string;
-          diagramBrief?: string;
-          diagramCaption?: string;
-        }>;
-      }>(response.text, 'unified drafting');
+        const parsed = safeJsonParse<{
+          title: string;
+          subtitle: string;
+          executiveSummary: string;
+          coverVisualConcept: string;
+          sections: Array<{
+            heading: string;
+            paragraphs: string[];
+            includeDiagram: boolean;
+            diagramKind?: string;
+            diagramBrief?: string;
+            diagramCaption?: string;
+          }>;
+        }>(response.text, 'unified drafting');
 
-      if (!Array.isArray(parsed.sections) || parsed.sections.length === 0) {
-        throw new GeminiServiceError('Drafting returned zero chapters.', 502, 'EMPTY_SECTIONS');
-      }
+        if (!Array.isArray(parsed.sections) || parsed.sections.length === 0) {
+          throw new GeminiServiceError('Drafting returned zero chapters.', 502, 'EMPTY_SECTIONS');
+        }
 
-      const validSections = parsed.sections.filter(
-        (s) => s && typeof s.heading === 'string' && Array.isArray(s.paragraphs) && s.paragraphs.length > 0
-      );
-      const chapters = normalizeDiagramAssignment(validSections, budget);
+        const validSections = parsed.sections.filter(
+          (s) => s && typeof s.heading === 'string' && Array.isArray(s.paragraphs) && s.paragraphs.length > 0
+        );
+        const chapters = normalizeDiagramAssignment(validSections, budget);
 
-      return {
-        title: (parsed.title || req.title).trim(),
-        subtitle: (parsed.subtitle || '').trim(),
-        executiveSummary: (parsed.executiveSummary || '').trim(),
-        coverVisualConcept: (parsed.coverVisualConcept || req.title).trim(),
-        chapters,
-        sections: validSections.slice(0, budget.sectionCount).map((s, idx) => ({
-          heading: chapters[idx]?.heading ?? normalizeSentenceCaseHeading(s.heading),
-          paragraphs: s.paragraphs,
-        })),
-      };
-    }, onStatusUpdate);
+        return {
+          title: (parsed.title || req.title).trim(),
+          subtitle: (parsed.subtitle || '').trim(),
+          executiveSummary: (parsed.executiveSummary || '').trim(),
+          coverVisualConcept: (parsed.coverVisualConcept || req.title).trim(),
+          chapters,
+          sections: validSections.slice(0, budget.sectionCount).map((s, idx) => ({
+            heading: chapters[idx]?.heading ?? normalizeSentenceCaseHeading(s.heading),
+            paragraphs: s.paragraphs,
+          })),
+        };
+      },
+      onStatusUpdate,
+      preferredModel
+    );
   }
 
   // Long-form path (9-15 pages): Outline + batched chapter drafting
   onStatusUpdate?.(`Planning ${budget.sectionCount}-chapter outline for ${budget.targetPages} pages...`);
-  const plan = await planDocumentOutline(req, budget, onStatusUpdate);
+  const plan = await planDocumentOutline(req, budget, onStatusUpdate, preferredModel);
 
   const batchSize = 6;
   const draftedSections: Array<{ heading: string; paragraphs: string[] }> = [];
@@ -650,7 +681,7 @@ export async function draftDocumentComplete(
     const batchIdx = Math.floor(i / batchSize) + 1;
     onStatusUpdate?.(`Drafting chapter batch ${batchIdx} of ${totalBatches}...`);
     const batch = plan.chapters.slice(i, i + batchSize);
-    const drafted = await draftChapterBatch(req, plan, batch, budget, onStatusUpdate);
+    const drafted = await draftChapterBatch(req, plan, batch, budget, onStatusUpdate, preferredModel);
     draftedSections.push(...drafted);
   }
 
@@ -667,7 +698,8 @@ export async function draftDocumentComplete(
 export async function planDocumentOutline(
   req: GenerateDocumentRequest,
   budget: PageBudgetPlan,
-  onStatusUpdate?: (message: string) => void
+  onStatusUpdate?: (message: string) => void,
+  preferredModel?: string
 ): Promise<DocumentOutlinePlan> {
   const ai = getGeminiClient();
 
@@ -679,15 +711,21 @@ export async function planDocumentOutline(
         `Document Blueprint: ${req.blueprint} (${BLUEPRINT_DESCRIPTIONS[req.blueprint]})`,
         `Target Tone: ${req.tone}`,
         `Target Audience: ${req.audience}`,
-        `Target Length: ${budget.targetPages} total pages (${budget.sectionCount} chapters, ~${budget.totalBodyWords} body words).`,
-        `Diagrams Requested: ${budget.diagramCount} inline diagrams across key chapters.`,
+        req.submittedBy ? `Submitted By: ${req.submittedBy}` : '',
+        req.submittedTo ? `Submitted To: ${req.submittedTo}` : '',
+        req.subject ? `Subject: ${req.subject}` : '',
+        req.classGrade ? `Class / Grade: ${req.classGrade}` : '',
+        req.rollNumber ? `Roll No. / ID: ${req.rollNumber}` : '',
+        req.submissionDate ? `Date: ${req.submissionDate}` : '',
+        `Target Length: EXACTLY ${budget.targetPages} total pages (${budget.sectionCount} chapters, ~${budget.totalBodyWords} body words).`,
+        `Multi-Visual Figures: Mark exactly ${budget.diagramCount} distinct chapters across the document with includeDiagram: true (roughly 1 figure per 1.5-2 pages).`,
         req.customInstructions ? `Custom User Focus / Constraints: ${req.customInstructions}` : '',
         '',
         'Core Project Description:',
         req.description,
         '',
         `Design a sharp, non-repetitive ${budget.sectionCount}-chapter outline tailored strictly to this project.`,
-        `Mark exactly ${budget.diagramCount} distinct middle chapters with includeDiagram: true.`,
+        `Calibrate chapter pacing for exact ${budget.targetPages} pages. Every chapter must maintain 3-4 line paragraph limits.`,
       ]
         .filter(Boolean)
         .join('\n'),
@@ -696,7 +734,7 @@ export async function planDocumentOutline(
           ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
           : {}),
         systemInstruction:
-          'You are an editorial director planning a multi-page publication. Produce a precise JSON outline with exact chapter count, concrete chapter focus points, and diagram briefs.',
+          'You are an expert Academic Assignment & Document Architect. Produce a precise JSON outline with exact chapter count, concrete chapter focus points, and detailed diagram briefs.',
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -741,7 +779,7 @@ export async function planDocumentOutline(
       coverVisualConcept: (parsed.coverVisualConcept || req.title).trim(),
       chapters: normalizeDiagramAssignment(parsed.chapters, budget),
     };
-  }, onStatusUpdate);
+  }, onStatusUpdate, preferredModel);
 }
 
 export async function draftChapterBatch(
@@ -749,7 +787,8 @@ export async function draftChapterBatch(
   plan: DocumentOutlinePlan,
   batch: PlannedChapter[],
   budget: PageBudgetPlan,
-  onStatusUpdate?: (message: string) => void
+  onStatusUpdate?: (message: string) => void,
+  preferredModel?: string
 ): Promise<Array<{ heading: string; paragraphs: string[] }>> {
   const ai = getGeminiClient();
 
@@ -813,7 +852,7 @@ export async function draftChapterBatch(
       throw new GeminiServiceError('Chapter batch returned no sections.', 502, 'EMPTY_BATCH');
     }
     return parsed.sections;
-  }, onStatusUpdate);
+  }, onStatusUpdate, preferredModel);
 }
 
 export async function humanizeDocumentBatched(
@@ -822,7 +861,8 @@ export async function humanizeDocumentBatched(
   sections: Array<{ heading: string; paragraphs: string[] }>,
   tone: WritingTone,
   audience: TargetAudience,
-  onStatusUpdate?: (message: string) => void
+  onStatusUpdate?: (message: string) => void,
+  preferredModel?: string
 ): Promise<{
   subtitle: string;
   executiveSummary: string;
@@ -910,7 +950,7 @@ export async function humanizeDocumentBatched(
         sections: Array<{ heading: string; paragraphs: string[] }>;
         changesSummary: string[];
       }>(response.text, 'humanization');
-    }, onStatusUpdate);
+    }, onStatusUpdate, preferredModel);
 
     batchResults.push(res);
   }
@@ -1021,6 +1061,7 @@ export async function generateCoverAndDiagramsInSingleCall(params: {
     brief: string;
   }>;
   onStatusUpdate?: (message: string) => void;
+  preferredModel?: string;
 }): Promise<VisualArtworkBundle> {
   if (!params.needCoverSvg && params.diagramRequests.length === 0) {
     return { diagrams: [] };
@@ -1029,76 +1070,80 @@ export async function generateCoverAndDiagramsInSingleCall(params: {
   const ai = getGeminiClient();
   const palette = THEME_PALETTES[params.theme];
 
-  return withModelFallbackAndRetry(async (modelName) => {
-    const promptLines = [
-      `Publication Title: "${params.title}"`,
-      `Palette: ink ${palette.primary}, accent ${palette.accent}, paper ${palette.bg}, muted ${palette.muted}.`,
-      '',
-    ];
+  return withModelFallbackAndRetry(
+    async (modelName) => {
+      const promptLines = [
+        `Publication Title: "${params.title}"`,
+        `Palette: ink ${palette.primary}, accent ${palette.accent}, paper ${palette.bg}, muted ${palette.muted}.`,
+        '',
+      ];
 
-    if (params.needCoverSvg) {
-      promptLines.push(
-        '1) coverSvg:',
-        `- Visual concept: ${params.visualConcept}`,
-        '- Standalone SVG with viewBox="0 0 1200 720" width="1200" height="720" xmlns="http://www.w3.org/2000/svg".',
-        '- ZERO <text>, <tspan>, <script>, <foreignObject>, or <image> tags. Use layered geometric shapes, curves, and gradients.',
-        ''
-      );
-    }
+      if (params.needCoverSvg) {
+        promptLines.push(
+          '1) coverSvg:',
+          `- Visual concept: ${params.visualConcept}`,
+          '- Standalone SVG with viewBox="0 0 1200 720" width="1200" height="720" xmlns="http://www.w3.org/2000/svg".',
+          '- ZERO <text>, <tspan>, <script>, <foreignObject>, or <image> tags. Use layered geometric shapes, curves, and gradients.',
+          ''
+        );
+      }
 
-    if (params.diagramRequests.length > 0) {
-      promptLines.push(
-        '2) diagrams (one entry per requested sectionIndex):',
-        '- Each diagram must be standalone SVG with viewBox="0 0 1120 560" width="1120" height="560" xmlns="http://www.w3.org/2000/svg".',
-        '- Start with <rect width="1120" height="560" fill="#FFFFFF"/>, use crisp rounded boxes (rx="8"), connectors, or chart bars inside x: 40..1080 and y: 40..520.',
-        '- Every <text> label must use font-family="Liberation Sans, DejaVu Sans, sans-serif" with short 2-5 word labels.',
-        '- ZERO <script>, <foreignObject>, or <image> tags.',
-        JSON.stringify(params.diagramRequests)
-      );
-    }
+      if (params.diagramRequests.length > 0) {
+        promptLines.push(
+          '2) diagrams (one entry per requested sectionIndex):',
+          '- Each diagram must be standalone SVG with viewBox="0 0 1120 560" width="1120" height="560" xmlns="http://www.w3.org/2000/svg".',
+          '- Start with <rect width="1120" height="560" fill="#FFFFFF"/>, use crisp rounded boxes (rx="8"), connectors, or chart bars inside x: 40..1080 and y: 40..520.',
+          '- Every <text> label must use font-family="Liberation Sans, DejaVu Sans, sans-serif" with short 2-5 word labels.',
+          '- ZERO <script>, <foreignObject>, or <image> tags.',
+          JSON.stringify(params.diagramRequests)
+        );
+      }
 
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: promptLines.join('\n'),
-      config: {
-        ...(modelName === PRIMARY_MODEL
-          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-          : {}),
-        systemInstruction:
-          'You are an editorial illustrator and information designer returning clean standalone SVG strings inside JSON.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            ...(params.needCoverSvg
-              ? {
-                  coverSvg: {
-                    type: Type.STRING,
-                    description: 'Valid standalone <svg ...>...</svg> string for the cover.',
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: promptLines.join('\n'),
+        config: {
+          ...(modelName === PRIMARY_MODEL
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          systemInstruction:
+            'You are an editorial illustrator and information designer returning clean standalone SVG strings inside JSON.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              ...(params.needCoverSvg
+                ? {
+                    coverSvg: {
+                      type: Type.STRING,
+                      description: 'Valid standalone <svg ...>...</svg> string for the cover.',
+                    },
+                  }
+                : {}),
+              diagrams: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    sectionIndex: { type: Type.INTEGER },
+                    svg: { type: Type.STRING },
                   },
-                }
-              : {}),
-            diagrams: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  sectionIndex: { type: Type.INTEGER },
-                  svg: { type: Type.STRING },
+                  required: ['sectionIndex', 'svg'],
                 },
-                required: ['sectionIndex', 'svg'],
               },
             },
+            required: params.needCoverSvg ? ['coverSvg', 'diagrams'] : ['diagrams'],
           },
-          required: params.needCoverSvg ? ['coverSvg', 'diagrams'] : ['diagrams'],
         },
-      },
-    });
+      });
 
-    const parsed = safeJsonParse<VisualArtworkBundle>(response.text, 'visual artwork');
-    return {
-      coverSvg: parsed.coverSvg,
-      diagrams: Array.isArray(parsed.diagrams) ? parsed.diagrams : [],
-    };
-  }, params.onStatusUpdate);
+      const parsed = safeJsonParse<VisualArtworkBundle>(response.text, 'visual artwork');
+      return {
+        coverSvg: parsed.coverSvg,
+        diagrams: Array.isArray(parsed.diagrams) ? parsed.diagrams : [],
+      };
+    },
+    params.onStatusUpdate,
+    params.preferredModel
+  );
 }

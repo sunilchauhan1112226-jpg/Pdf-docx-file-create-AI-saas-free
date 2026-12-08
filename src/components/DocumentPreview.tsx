@@ -285,6 +285,68 @@ export function DocumentPreview({
               {document.subtitle}
             </p>
 
+            {Boolean(
+              document.submittedBy ||
+                document.submittedTo ||
+                document.subject ||
+                document.classGrade ||
+                document.rollNumber ||
+                document.submissionDate
+            ) && (
+              <div className="my-5 rounded-lg border border-slate-200 bg-[#F8FAFC] p-4 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-2.5 gap-x-4">
+                  {document.submittedBy && (
+                    <div>
+                      <span className="font-semibold text-slate-500 uppercase tracking-wider text-[10px] block">
+                        Submitted By
+                      </span>
+                      <span className="font-medium text-slate-800 text-xs">{document.submittedBy}</span>
+                    </div>
+                  )}
+                  {document.submittedTo && (
+                    <div>
+                      <span className="font-semibold text-slate-500 uppercase tracking-wider text-[10px] block">
+                        Submitted To
+                      </span>
+                      <span className="font-medium text-slate-800 text-xs">{document.submittedTo}</span>
+                    </div>
+                  )}
+                  {document.subject && (
+                    <div>
+                      <span className="font-semibold text-slate-500 uppercase tracking-wider text-[10px] block">
+                        Subject / Course
+                      </span>
+                      <span className="font-medium text-slate-800 text-xs">{document.subject}</span>
+                    </div>
+                  )}
+                  {document.classGrade && (
+                    <div>
+                      <span className="font-semibold text-slate-500 uppercase tracking-wider text-[10px] block">
+                        Class / Semester
+                      </span>
+                      <span className="font-medium text-slate-800 text-xs">{document.classGrade}</span>
+                    </div>
+                  )}
+                  {document.rollNumber && (
+                    <div>
+                      <span className="font-semibold text-slate-500 uppercase tracking-wider text-[10px] block">
+                        Roll No. / ID
+                      </span>
+                      <span className="font-medium text-slate-800 text-xs">{document.rollNumber}</span>
+                    </div>
+                  )}
+                  {document.submissionDate && (
+                    <div>
+                      <span className="font-semibold text-slate-500 uppercase tracking-wider text-[10px] block">
+                        Date
+                      </span>
+                      <span className="font-medium text-slate-800 text-xs">{document.submissionDate}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="my-6 overflow-hidden rounded-md border border-slate-200 bg-slate-50">
               {!coverImageFailed ? (
                 <img
@@ -318,7 +380,20 @@ export function DocumentPreview({
               <h3 className="font-serif text-2xl font-semibold text-slate-900">
                 {document.title}
               </h3>
-              <p className="mt-2 text-sm leading-relaxed text-slate-600">
+              {document.subtitle && (
+                <p className="mt-1 text-sm text-slate-500 italic">
+                  {document.subtitle}
+                </p>
+              )}
+              {Boolean(document.submittedBy || document.submittedTo || document.subject) && (
+                <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
+                  {document.submittedBy && <span><strong>By:</strong> {document.submittedBy}</span>}
+                  {document.submittedTo && <span><strong>To:</strong> {document.submittedTo}</span>}
+                  {document.subject && <span><strong>Subject:</strong> {document.subject}</span>}
+                  {document.submissionDate && <span><strong>Date:</strong> {document.submissionDate}</span>}
+                </div>
+              )}
+              <p className="mt-3 text-sm leading-relaxed text-slate-600">
                 {document.executiveSummary}
               </p>
             </div>

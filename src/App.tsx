@@ -10,10 +10,14 @@ import type {
   CachedExportBlob,
   CompiledDocumentResult,
   CoverMode,
+  DiagramKind,
   DocumentBlueprint,
+  DocumentSection,
   DocumentTheme,
   ExportFormat,
+  HumanizerMetrics,
   PipelineProgressState,
+  SectionDiagram,
   TargetAudience,
   WritingTone,
 } from './types/document';
@@ -28,6 +32,12 @@ export default function App() {
   const [theme, setTheme] = useState<DocumentTheme>('editorial');
   const [includeDiagrams, setIncludeDiagrams] = useState(true);
   const [authorName, setAuthorName] = useState('');
+  const [submittedBy, setSubmittedBy] = useState('');
+  const [submittedTo, setSubmittedTo] = useState('');
+  const [classGrade, setClassGrade] = useState('');
+  const [subject, setSubject] = useState('');
+  const [rollNumber, setRollNumber] = useState('');
+  const [submissionDate, setSubmissionDate] = useState('');
   const [customInstructions, setCustomInstructions] = useState('');
   const [coverMode, setCoverMode] = useState<CoverMode>('auto');
   const [uploadedCoverDataUrl, setUploadedCoverDataUrl] = useState<string | null>(null);
@@ -80,6 +90,12 @@ export default function App() {
     setTheme('editorial');
     setIncludeDiagrams(true);
     setAuthorName('');
+    setSubmittedBy('');
+    setSubmittedTo('');
+    setClassGrade('');
+    setSubject('');
+    setRollNumber('');
+    setSubmissionDate('');
     setCustomInstructions('');
     setCoverMode('auto');
     setUploadedCoverDataUrl(null);
@@ -98,6 +114,24 @@ export default function App() {
     setProgress(null);
   }
 
+  async function postPipelineStep<T>(
+    path: string,
+    payload: Record<string, unknown>,
+    signal: AbortSignal,
+    fallbackMessage: string
+  ): Promise<T> {
+    const response = await fetch(apiUrl(path), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, fallbackMessage));
+    }
+    return (await response.json()) as T;
+  }
+
   async function handleGenerate() {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -108,107 +142,308 @@ export default function App() {
     setResult(null);
     setIsManuscriptEdited(false);
     setIsGenerating(true);
-    setProgress({
-      stage: 'drafting',
-      message: `Starting ${targetPages}-page AI drafting pipeline...`,
-    });
+
+    interface PlannedChapterPayload {
+      heading: string;
+      focusPoints: string[];
+      includeDiagram: boolean;
+      diagramKind?: DiagramKind;
+      diagramBrief?: string;
+      diagramCaption?: string;
+    }
+
+    interface OutlinePlanPayload {
+      title: string;
+      subtitle: string;
+      executiveSummary: string;
+      coverVisualConcept: string;
+      chapters: PlannedChapterPayload[];
+    }
+
+    const safeAuthor = authorName.trim() || undefined;
+    const safeSubmittedBy = submittedBy.trim() || safeAuthor;
+    const safeSubmittedTo = submittedTo.trim() || undefined;
+    const safeClassGrade = classGrade.trim() || undefined;
+    const safeSubject = subject.trim() || undefined;
+    const safeRollNumber = rollNumber.trim() || undefined;
+    const safeSubmissionDate = submissionDate.trim() || undefined;
+
+    const baseRequest = {
+      title: title.trim(),
+      description: description.trim(),
+      targetPages,
+      blueprint,
+      tone,
+      audience,
+      theme,
+      includeDiagrams,
+      authorName: safeAuthor,
+      submittedBy: safeSubmittedBy,
+      submittedTo: safeSubmittedTo,
+      classGrade: safeClassGrade,
+      subject: safeSubject,
+      rollNumber: safeRollNumber,
+      submissionDate: safeSubmissionDate,
+      customInstructions: customInstructions.trim() || undefined,
+      format,
+      coverMode,
+    };
 
     try {
-      const response = await fetch(apiUrl('/api/documents/generate'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          title: title.trim(),
-          description: description.trim(),
-          targetPages,
-          blueprint,
-          tone,
-          audience,
-          theme,
-          includeDiagrams,
-          authorName: authorName.trim() || undefined,
-          customInstructions: customInstructions.trim() || undefined,
-          format,
-          coverMode,
-          uploadedCoverDataUrl: coverMode === 'upload' ? uploadedCoverDataUrl : undefined,
-        }),
+      // Stage 1: Outline & Drafting
+      setProgress({
+        stage: 'drafting',
+        message:
+          targetPages <= 8
+            ? `Drafting manuscript for ~${targetPages} pages...`
+            : `Planning multi-chapter outline for ~${targetPages} pages...`,
       });
 
-      if (!response.ok) {
-        const message = await readApiErrorMessage(response, 'Document generation request failed');
-        throw new Error(message);
-      }
+      const draftResp = await postPipelineStep<{
+        mode: 'complete' | 'outline';
+        targetPages: number;
+        title?: string;
+        subtitle?: string;
+        executiveSummary?: string;
+        coverVisualConcept?: string;
+        chapters?: PlannedChapterPayload[];
+        sections?: Array<{ heading: string; paragraphs: string[] }>;
+        plan?: OutlinePlanPayload;
+        modelUsed?: string;
+      }>('/api/documents/draft', baseRequest, controller.signal, 'Document drafting failed');
 
-      if (!response.body) {
-        throw new Error('Server did not return a progress stream.');
-      }
+      let preferredModel = draftResp.modelUsed;
+      let docTitle = draftResp.title || title.trim();
+      let docSubtitle = draftResp.subtitle || '';
+      let docSummary = draftResp.executiveSummary || '';
+      let coverConcept = draftResp.coverVisualConcept || docTitle;
+      let chaptersMeta: PlannedChapterPayload[] = draftResp.chapters ?? [];
+      let draftedSections: Array<{ heading: string; paragraphs: string[] }> =
+        draftResp.sections ?? [];
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let completedResult: CompiledDocumentResult | null = null;
-      let streamError: string | null = null;
+      if (draftResp.mode === 'outline' && draftResp.plan) {
+        const plan = draftResp.plan;
+        docTitle = plan.title || docTitle;
+        docSubtitle = plan.subtitle || docSubtitle;
+        docSummary = plan.executiveSummary || docSummary;
+        coverConcept = plan.coverVisualConcept || coverConcept;
+        chaptersMeta = plan.chapters;
 
-      const processBlock = (block: string) => {
-        const lines = block.split('\n');
-        let eventName = 'message';
-        const dataLines: string[] = [];
+        const batchSize = 5;
+        const totalBatches = Math.ceil(plan.chapters.length / batchSize);
+        draftedSections = [];
 
-        for (const line of lines) {
-          if (line.startsWith(':')) continue;
-          if (line.startsWith('event:')) {
-            eventName = line.slice(6).trim();
-          } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5).trim());
-          }
-        }
-
-        const rawData = dataLines.join('\n');
-        if (!rawData) return;
-
-        let parsed: Record<string, unknown>;
-        try {
-          parsed = JSON.parse(rawData) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-
-        if (eventName === 'progress') {
+        for (let i = 0; i < plan.chapters.length; i += batchSize) {
+          const batchIndex = Math.floor(i / batchSize) + 1;
           setProgress({
-            stage: parsed.stage as PipelineProgressState['stage'],
-            message: String(parsed.message ?? ''),
+            stage: 'drafting',
+            message: `Drafting chapter batch ${batchIndex} of ${totalBatches}...`,
           });
-        } else if (eventName === 'complete') {
-          completedResult = parsed as unknown as CompiledDocumentResult;
-        } else if (eventName === 'error') {
-          streamError = String(parsed.message ?? 'Document generation failed.');
+          const batchRes = await postPipelineStep<{
+            sections: Array<{ heading: string; paragraphs: string[] }>;
+            modelUsed?: string;
+          }>(
+            '/api/documents/draft-batch',
+            {
+              ...baseRequest,
+              plan,
+              batch: plan.chapters.slice(i, i + batchSize),
+              preferredModel,
+            },
+            controller.signal,
+            'Chapter batch drafting failed'
+          );
+          if (batchRes.modelUsed) preferredModel = batchRes.modelUsed;
+          draftedSections.push(...batchRes.sections);
         }
+      }
+
+      // Stage 2: Humanizer v2.1.1 Pass (batched into <=6 chapters per call)
+      setProgress({
+        stage: 'humanizing',
+        message: 'Removing AI patterns, varying sentence burstiness, and polishing voice...',
+      });
+
+      const humanizeChunkSize = 6;
+      const humanizeBatches = Math.max(1, Math.ceil(draftedSections.length / humanizeChunkSize));
+      const humanizedSections: DocumentSection[] = [];
+      const collectedChanges = new Set<string>();
+      let finalSubtitle = docSubtitle;
+      let finalSummary = docSummary;
+
+      for (let i = 0; i < draftedSections.length; i += humanizeChunkSize) {
+        const batchIdx = Math.floor(i / humanizeChunkSize);
+        if (humanizeBatches > 1) {
+          setProgress({
+            stage: 'humanizing',
+            message: `Humanizing chapter batch ${batchIdx + 1} of ${humanizeBatches}...`,
+          });
+        }
+        const batchSlice = draftedSections.slice(i, i + humanizeChunkSize);
+        const humRes = await postPipelineStep<{
+          subtitle: string;
+          executiveSummary: string;
+          sections: DocumentSection[];
+          changesSummary: string[];
+          modelUsed?: string;
+        }>(
+          '/api/documents/humanize-batch',
+          {
+            subtitle: batchIdx === 0 ? docSubtitle : '',
+            executiveSummary: batchIdx === 0 ? docSummary : '',
+            sections: batchSlice,
+            tone,
+            audience,
+            preferredModel,
+          },
+          controller.signal,
+          'Text humanization failed'
+        );
+        if (humRes.modelUsed) preferredModel = humRes.modelUsed;
+        if (batchIdx === 0) {
+          finalSubtitle = humRes.subtitle || docSubtitle;
+          finalSummary = humRes.executiveSummary || docSummary;
+        }
+        humanizedSections.push(...humRes.sections);
+        for (const note of humRes.changesSummary ?? []) {
+          if (note) collectedChanges.add(note);
+        }
+      }
+
+      // Stage 3: Cover Artwork & Inline Chapter Figures
+      setProgress({
+        stage: 'cover',
+        message:
+          coverMode === 'upload'
+            ? 'Optimizing your uploaded cover image for print...'
+            : 'Designing custom cover illustration and chapter figures...',
+      });
+
+      const diagramRequests = includeDiagrams
+        ? chaptersMeta
+            .map((ch, idx) =>
+              ch.includeDiagram && humanizedSections[idx]
+                ? {
+                    sectionIndex: idx,
+                    heading: humanizedSections[idx].heading,
+                    kind: ch.diagramKind ?? ('architecture' as DiagramKind),
+                    brief: ch.diagramBrief || `Visual diagram for ${humanizedSections[idx].heading}`,
+                    caption: ch.diagramCaption || humanizedSections[idx].heading,
+                  }
+                : null
+            )
+            .filter((item): item is NonNullable<typeof item> => item !== null)
+        : [];
+
+      const coverRes = await postPipelineStep<{
+        coverDataUrl: string;
+        diagrams: Array<SectionDiagram & { sectionIndex: number }>;
+        modelUsed?: string;
+      }>(
+        '/api/documents/cover',
+        {
+          title: docTitle,
+          coverVisualConcept: coverConcept,
+          theme,
+          coverMode,
+          uploadedCoverDataUrl: coverMode === 'upload' ? uploadedCoverDataUrl : undefined,
+          diagramRequests,
+          preferredModel,
+        },
+        controller.signal,
+        'Cover and diagram generation failed'
+      );
+
+      for (const diag of coverRes.diagrams ?? []) {
+        const target = humanizedSections[diag.sectionIndex];
+        if (target) {
+          target.diagram = {
+            title: diag.title,
+            caption: diag.caption,
+            kind: diag.kind,
+            dataUrl: diag.dataUrl,
+            width: diag.width,
+            height: diag.height,
+          };
+        }
+      }
+
+      // Stage 4: Document Compilation
+      setProgress({
+        stage: 'compiling',
+        message: `Typesetting cover page, figures, and compiling .${format} file...`,
+      });
+
+      const exportRes = await postPipelineStep<{
+        format: ExportFormat;
+        fileName: string;
+        fileSizeBytes: number;
+        pageCount?: number;
+        actualPdfPages?: number;
+        wordCount: number;
+        readingTimeMinutes: number;
+        humanizerMetrics: HumanizerMetrics;
+        generatedAt: string;
+        downloadToken: string;
+        downloadUrl: string;
+        fileBase64?: string;
+        mimeType?: string;
+      }>(
+        '/api/documents/export',
+        {
+          title: docTitle,
+          subtitle: finalSubtitle,
+          authorName: safeAuthor,
+          submittedBy: safeSubmittedBy,
+          submittedTo: safeSubmittedTo,
+          classGrade: safeClassGrade,
+          subject: safeSubject,
+          rollNumber: safeRollNumber,
+          submissionDate: safeSubmissionDate,
+          targetPages,
+          blueprint,
+          theme,
+          executiveSummary: finalSummary,
+          sections: humanizedSections,
+          coverDataUrl: coverRes.coverDataUrl,
+          format,
+        },
+        controller.signal,
+        `Failed to compile .${format} document`
+      );
+
+      const completedResult: CompiledDocumentResult = {
+        title: docTitle,
+        subtitle: finalSubtitle,
+        authorName: safeAuthor,
+        submittedBy: safeSubmittedBy,
+        submittedTo: safeSubmittedTo,
+        classGrade: safeClassGrade,
+        subject: safeSubject,
+        rollNumber: safeRollNumber,
+        submissionDate: safeSubmissionDate,
+        blueprint,
+        tone,
+        audience,
+        theme,
+        targetPages: draftResp.targetPages ?? targetPages,
+        actualPdfPages: exportRes.actualPdfPages ?? exportRes.pageCount,
+        executiveSummary: finalSummary,
+        sections: humanizedSections,
+        changesSummary: Array.from(collectedChanges).slice(0, 6),
+        humanizerMetrics: exportRes.humanizerMetrics,
+        coverDataUrl: coverRes.coverDataUrl,
+        format: exportRes.format,
+        fileName: exportRes.fileName,
+        fileSizeBytes: exportRes.fileSizeBytes,
+        wordCount: exportRes.wordCount,
+        readingTimeMinutes: exportRes.readingTimeMinutes,
+        downloadToken: exportRes.downloadToken,
+        downloadUrl: exportRes.downloadUrl,
+        fileBase64: exportRes.fileBase64,
+        mimeType: exportRes.mimeType,
+        generatedAt: exportRes.generatedAt,
       };
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split('\n\n');
-        buffer = blocks.pop() ?? '';
-        for (const block of blocks) {
-          if (block.trim()) {
-            processBlock(block);
-          }
-        }
-      }
-
-      if (buffer.trim()) {
-        processBlock(buffer);
-      }
-
-      if (streamError) {
-        throw new Error(streamError);
-      }
-      if (!completedResult) {
-        throw new Error('Generation stream ended before producing a final document.');
-      }
 
       setResult(completedResult);
       setProgress(null);
@@ -268,6 +503,13 @@ export default function App() {
           title: result.title,
           subtitle: result.subtitle,
           authorName: result.authorName,
+          submittedBy: result.submittedBy,
+          submittedTo: result.submittedTo,
+          classGrade: result.classGrade,
+          subject: result.subject,
+          rollNumber: result.rollNumber,
+          submissionDate: result.submissionDate,
+          targetPages: result.targetPages,
           blueprint: result.blueprint,
           theme: result.theme,
           executiveSummary: result.executiveSummary,
@@ -367,6 +609,12 @@ export default function App() {
               theme={theme}
               includeDiagrams={includeDiagrams}
               authorName={authorName}
+              submittedBy={submittedBy}
+              submittedTo={submittedTo}
+              classGrade={classGrade}
+              subject={subject}
+              rollNumber={rollNumber}
+              submissionDate={submissionDate}
               customInstructions={customInstructions}
               coverMode={coverMode}
               uploadedCoverDataUrl={uploadedCoverDataUrl}
@@ -382,6 +630,12 @@ export default function App() {
               onThemeChange={setTheme}
               onIncludeDiagramsChange={setIncludeDiagrams}
               onAuthorNameChange={setAuthorName}
+              onSubmittedByChange={setSubmittedBy}
+              onSubmittedToChange={setSubmittedTo}
+              onClassGradeChange={setClassGrade}
+              onSubjectChange={setSubject}
+              onRollNumberChange={setRollNumber}
+              onSubmissionDateChange={setSubmissionDate}
               onCustomInstructionsChange={setCustomInstructions}
               onCoverModeChange={setCoverMode}
               onUploadedCoverChange={(dataUrl, fileName) => {

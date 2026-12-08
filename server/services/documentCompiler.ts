@@ -13,10 +13,15 @@ import {
   PageBreak,
   PageNumber,
   Paragraph,
+  Table,
+  TableCell,
+  TableRow,
   TextRun,
+  WidthType,
 } from 'docx';
 import PDFDocument from 'pdfkit';
 import type {
+  AcademicMetadata,
   DocumentBlueprint,
   DocumentSection,
   DocumentTheme,
@@ -166,12 +171,13 @@ const BLUEPRINT_LABELS: Record<DocumentBlueprint, string> = {
   'executive-whitepaper': 'EXECUTIVE WHITEPAPER',
 };
 
-export interface CompileInput {
+export interface CompileInput extends AcademicMetadata {
   title: string;
   subtitle: string;
   authorName?: string;
   blueprint: DocumentBlueprint;
   theme: DocumentTheme;
+  targetPages?: number;
   executiveSummary: string;
   sections: DocumentSection[];
   cover: ProcessedCoverImage;
@@ -195,7 +201,7 @@ export async function compilePdfBuffer(
       info: {
         Title: pdfSafeText(input.title),
         Subject: pdfSafeText(input.subtitle),
-        Author: pdfSafeText(input.authorName || 'Folio Editorial Studio'),
+        Author: pdfSafeText(input.submittedBy || input.authorName || 'Folio Editorial Studio'),
         Creator: 'Folio Editorial Studio',
       },
     });
@@ -216,8 +222,9 @@ export async function compilePdfBuffer(
     doc.rect(doc.page.margins.left, 64, 54, 2.5).fill(`#${style.accentHex}`);
 
     const kickerParts = [blueprintLabel, input.generatedDateLabel.toUpperCase()];
-    if (input.authorName?.trim()) {
-      kickerParts.push(input.authorName.trim().toUpperCase());
+    const primaryAuthor = input.submittedBy?.trim() || input.authorName?.trim();
+    if (primaryAuthor) {
+      kickerParts.push(primaryAuthor.toUpperCase());
     }
     doc
       .font('Helvetica')
@@ -229,7 +236,7 @@ export async function compilePdfBuffer(
 
     doc.moveDown(0.7);
 
-    const titleSize = input.title.length > 62 ? 23 : 27;
+    const titleSize = input.title.length > 62 ? 22 : 26;
     doc
       .font(style.pdfHeadingFont)
       .fontSize(titleSize)
@@ -239,22 +246,68 @@ export async function compilePdfBuffer(
         lineGap: 3.5,
       });
 
-    doc.moveDown(0.45);
+    doc.moveDown(0.35);
 
     doc
       .font(style.pdfBodyFont)
-      .fontSize(12)
+      .fontSize(11.5)
       .fillColor(`#${style.bodyHex}`)
       .text(pdfSafeText(input.subtitle), {
         width: contentWidth,
-        lineGap: 4,
+        lineGap: 3.5,
       });
 
-    doc.moveDown(1.0);
+    // Optional Academic Credentials Box
+    const academicFields: Array<{ label: string; value: string }> = [
+      input.submittedBy ? { label: 'Submitted By', value: input.submittedBy } : null,
+      input.submittedTo ? { label: 'Submitted To', value: input.submittedTo } : null,
+      input.subject ? { label: 'Subject', value: input.subject } : null,
+      input.classGrade ? { label: 'Class / Grade', value: input.classGrade } : null,
+      input.rollNumber ? { label: 'Roll No. / ID', value: input.rollNumber } : null,
+      input.submissionDate ? { label: 'Date', value: input.submissionDate } : null,
+    ].filter((item): item is { label: string; value: string } => Boolean(item));
+
+    if (academicFields.length > 0) {
+      doc.moveDown(0.5);
+      const startBoxY = doc.y;
+      const numRows = Math.ceil(academicFields.length / 2);
+      const boxHeight = 14 + numRows * 17;
+
+      doc
+        .roundedRect(doc.page.margins.left, startBoxY, contentWidth, boxHeight, 4)
+        .fillAndStroke('#F8FAFC', '#E2E8F0');
+
+      for (let fIdx = 0; fIdx < academicFields.length; fIdx++) {
+        const field = academicFields[fIdx];
+        const isRightCol = fIdx % 2 === 1;
+        const rowIdx = Math.floor(fIdx / 2);
+        const colX = isRightCol
+          ? doc.page.margins.left + contentWidth * 0.52
+          : doc.page.margins.left + 12;
+        const rowY = startBoxY + 8 + rowIdx * 17;
+        const colW = contentWidth * 0.45;
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(8)
+          .fillColor(`#${style.mutedHex}`)
+          .text(`${pdfSafeText(field.label)}: `, colX, rowY, { continued: true, width: colW })
+          .font('Helvetica')
+          .fillColor(`#${style.inkHex}`)
+          .text(pdfSafeText(field.value), { width: colW, ellipsis: true });
+      }
+
+      doc.y = startBoxY + boxHeight + 10;
+    } else {
+      doc.moveDown(0.7);
+    }
 
     // Measure available vertical space so Page 1 fits cleanly on 1 page without overflow
-    const reservedBottom = 165;
-    const maxCoverHeight = Math.max(150, Math.min(265, pageHeight - doc.y - reservedBottom));
+    const summaryEstHeight = input.executiveSummary
+      ? Math.min(110, doc.heightOfString(pdfSafeText(input.executiveSummary), { width: contentWidth, lineGap: 3.5 }))
+      : 0;
+    const reservedBottom = summaryEstHeight + 105;
+    const maxCoverHeight = Math.max(85, Math.min(220, pageHeight - doc.y - reservedBottom));
     const scale = Math.min(contentWidth / input.cover.width, maxCoverHeight / input.cover.height, 1);
     const drawWidth = Math.round(input.cover.width * scale);
     const drawHeight = Math.round(input.cover.height * scale);
@@ -271,16 +324,16 @@ export async function compilePdfBuffer(
       .strokeColor('#CBD5E1')
       .stroke();
 
-    doc.y = imgY + drawHeight + 18;
+    doc.y = imgY + drawHeight + 14;
 
     if (input.executiveSummary) {
       doc
         .font(style.pdfBodyFont)
-        .fontSize(10.25)
+        .fontSize(10)
         .fillColor(`#${style.mutedHex}`)
         .text(pdfSafeText(input.executiveSummary), doc.page.margins.left, doc.y, {
           width: contentWidth,
-          lineGap: 4,
+          lineGap: 3.5,
         });
     }
 
@@ -300,13 +353,17 @@ export async function compilePdfBuffer(
       `${input.readingTimeMinutes} min read`,
     ];
 
+    const prevPage1Bottom = doc.page.margins.bottom;
+    doc.page.margins.bottom = 0;
     doc
       .font('Helvetica')
       .fontSize(8.5)
       .fillColor(`#${style.mutedHex}`)
       .text(pdfSafeText(metaItems.join('  ·  ')), doc.page.margins.left, coverFooterY + 11, {
         width: contentWidth,
+        lineBreak: false,
       });
+    doc.page.margins.bottom = prevPage1Bottom;
 
     // --- BODY PAGES ---
     const drawBodyHeader = () => {
@@ -347,12 +404,18 @@ export async function compilePdfBuffer(
     startBodyPage();
 
     let figureCounter = 0;
+    const isShortDoc = Boolean(input.targetPages && input.targetPages <= 4);
+    const bodyFontSize = isShortDoc ? 9.8 : 10;
+    const bodyLineGap = isShortDoc ? 3.4 : 3.6;
+    const bodyParaGap = isShortDoc ? 5 : 6;
+    const maxFigHeight = isShortDoc ? 130 : 145;
 
     for (let i = 0; i < input.sections.length; i++) {
       const section = input.sections[i];
 
       // Prevent orphaned headings at bottom of a page
-      if (doc.y > pageHeight - doc.page.margins.bottom - 115) {
+      const orphanThreshold = 65;
+      if (doc.y > pageHeight - doc.page.margins.bottom - orphanThreshold) {
         startBodyPage();
       }
 
@@ -369,25 +432,25 @@ export async function compilePdfBuffer(
 
       doc
         .font(style.pdfHeadingFont)
-        .fontSize(15)
+        .fontSize(14.5)
         .fillColor(`#${style.inkHex}`)
         .text(pdfSafeText(section.heading), {
           width: contentWidth,
           lineGap: 3,
         });
 
-      doc.moveDown(0.45);
+      doc.moveDown(0.4);
 
       const firstPara = section.paragraphs[0];
       if (firstPara) {
         doc
           .font(style.pdfBodyFont)
-          .fontSize(10.5)
+          .fontSize(bodyFontSize)
           .fillColor(`#${style.bodyHex}`)
           .text(pdfSafeText(firstPara), {
             width: contentWidth,
-            lineGap: 4.5,
-            paragraphGap: 8,
+            lineGap: bodyLineGap,
+            paragraphGap: bodyParaGap,
           });
       }
 
@@ -398,18 +461,18 @@ export async function compilePdfBuffer(
           figureCounter++;
           const figScale = Math.min(
             contentWidth / section.diagram.width,
-            225 / section.diagram.height,
+            maxFigHeight / section.diagram.height,
             1
           );
           const figW = Math.round(section.diagram.width * figScale);
           const figH = Math.round(section.diagram.height * figScale);
-          const neededHeight = figH + 42;
+          const neededHeight = figH + 36;
 
           if (doc.y + neededHeight > pageHeight - doc.page.margins.bottom - 14) {
             startBodyPage();
           }
 
-          doc.moveDown(0.3);
+          doc.moveDown(0.25);
           const figX = doc.page.margins.left + Math.round((contentWidth - figW) / 2);
           const figY = doc.y;
 
@@ -420,10 +483,10 @@ export async function compilePdfBuffer(
             .strokeColor('#CBD5E1')
             .stroke();
 
-          doc.y = figY + figH + 7;
+          doc.y = figY + figH + 6;
           doc
             .font('Helvetica')
-            .fontSize(8.5)
+            .fontSize(8)
             .fillColor(`#${style.mutedHex}`)
             .text(
               pdfSafeText(`Figure ${figureCounter}: ${section.diagram.caption}`),
@@ -431,22 +494,22 @@ export async function compilePdfBuffer(
               doc.y,
               { width: contentWidth, align: 'center' }
             );
-          doc.moveDown(0.75);
+          doc.moveDown(0.55);
         }
       }
 
       for (let pIdx = 1; pIdx < section.paragraphs.length; pIdx++) {
-        if (doc.y > pageHeight - doc.page.margins.bottom - 52) {
+        if (doc.y > pageHeight - doc.page.margins.bottom - 45) {
           startBodyPage();
         }
         doc
           .font(style.pdfBodyFont)
-          .fontSize(10.5)
+          .fontSize(bodyFontSize)
           .fillColor(`#${style.bodyHex}`)
           .text(pdfSafeText(section.paragraphs[pIdx]), {
             width: contentWidth,
-            lineGap: 4.5,
-            paragraphGap: 8,
+            lineGap: bodyLineGap,
+            paragraphGap: bodyParaGap,
           });
       }
 
@@ -469,12 +532,14 @@ export async function compilePdfBuffer(
     totalPages = range.count;
     for (let idx = 1; idx < range.count; idx++) {
       doc.switchToPage(idx);
+      const prevBottomMargin = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
       doc
         .font('Helvetica')
         .fontSize(8)
         .fillColor(`#${style.mutedHex}`)
         .text(
-          pdfSafeText(input.authorName?.trim() || 'Folio Editorial Studio'),
+          pdfSafeText(input.submittedBy || input.authorName || 'Folio Editorial Studio'),
           doc.page.margins.left,
           pageHeight - 38,
           { width: contentWidth * 0.6, lineBreak: false }
@@ -487,8 +552,9 @@ export async function compilePdfBuffer(
           `Page ${idx} of ${range.count - 1}`,
           doc.page.margins.left,
           pageHeight - 38,
-          { width: contentWidth, align: 'right' }
+          { width: contentWidth, align: 'right', lineBreak: false }
         );
+      doc.page.margins.bottom = prevBottomMargin;
     }
 
     doc.end();
@@ -506,11 +572,74 @@ export async function compileDocxBuffer(input: CompileInput): Promise<Buffer> {
   const imgHeight = Math.max(90, Math.round(input.cover.height * scale));
 
   const kickerParts = [blueprintLabel, input.generatedDateLabel.toUpperCase()];
-  if (input.authorName?.trim()) {
-    kickerParts.push(input.authorName.trim().toUpperCase());
+  const primaryAuthor = input.submittedBy?.trim() || input.authorName?.trim();
+  if (primaryAuthor) {
+    kickerParts.push(primaryAuthor.toUpperCase());
   }
 
-  const coverChildren: Paragraph[] = [
+  const academicFields: Array<{ label: string; value: string }> = [
+    input.submittedBy ? { label: 'Submitted By', value: input.submittedBy } : null,
+    input.submittedTo ? { label: 'Submitted To', value: input.submittedTo } : null,
+    input.subject ? { label: 'Subject', value: input.subject } : null,
+    input.classGrade ? { label: 'Class / Grade', value: input.classGrade } : null,
+    input.rollNumber ? { label: 'Roll No. / ID', value: input.rollNumber } : null,
+    input.submissionDate ? { label: 'Date', value: input.submissionDate } : null,
+  ].filter((item): item is { label: string; value: string } => Boolean(item));
+
+  let academicTable: Table | null = null;
+  if (academicFields.length > 0) {
+    const tableRows: TableRow[] = [];
+    for (let r = 0; r < academicFields.length; r += 2) {
+      const left = academicFields[r];
+      const right = academicFields[r + 1];
+      tableRows.push(
+        new TableRow({
+          children: [
+            new TableCell({
+              width: { size: 50, type: WidthType.PERCENTAGE },
+              margins: { top: 80, bottom: 80, left: 120, right: 120 },
+              children: [
+                new Paragraph({
+                  children: [
+                    new TextRun({ text: `${left.label}: `, bold: true, size: 18, color: style.mutedHex, font: style.docxBodyFont }),
+                    new TextRun({ text: left.value, size: 18, color: style.inkHex, font: style.docxBodyFont }),
+                  ],
+                }),
+              ],
+            }),
+            new TableCell({
+              width: { size: 50, type: WidthType.PERCENTAGE },
+              margins: { top: 80, bottom: 80, left: 120, right: 120 },
+              children: right
+                ? [
+                    new Paragraph({
+                      children: [
+                        new TextRun({ text: `${right.label}: `, bold: true, size: 18, color: style.mutedHex, font: style.docxBodyFont }),
+                        new TextRun({ text: right.value, size: 18, color: style.inkHex, font: style.docxBodyFont }),
+                      ],
+                    }),
+                  ]
+                : [],
+            }),
+          ],
+        })
+      );
+    }
+    academicTable = new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      borders: {
+        top: { style: BorderStyle.SINGLE, size: 2, color: 'E2E8F0' },
+        bottom: { style: BorderStyle.SINGLE, size: 2, color: 'E2E8F0' },
+        left: { style: BorderStyle.SINGLE, size: 2, color: 'E2E8F0' },
+        right: { style: BorderStyle.SINGLE, size: 2, color: 'E2E8F0' },
+        insideHorizontal: { style: BorderStyle.SINGLE, size: 2, color: 'E2E8F0' },
+        insideVertical: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+      },
+      rows: tableRows,
+    });
+  }
+
+  const coverChildren: (Paragraph | Table)[] = [
     new Paragraph({
       spacing: { before: 100, after: 160 },
       children: [
@@ -535,7 +664,7 @@ export async function compileDocxBuffer(input: CompileInput): Promise<Buffer> {
       ],
     }),
     new Paragraph({
-      spacing: { after: 280 },
+      spacing: { after: 220 },
       children: [
         new TextRun({
           text: input.subtitle,
@@ -545,6 +674,15 @@ export async function compileDocxBuffer(input: CompileInput): Promise<Buffer> {
         }),
       ],
     }),
+    ...(academicTable
+      ? [
+          academicTable,
+          new Paragraph({
+            spacing: { before: 120, after: 120 },
+            children: [],
+          }),
+        ]
+      : []),
     new Paragraph({
       alignment: AlignmentType.CENTER,
       spacing: { before: 80, after: 280 },
@@ -590,7 +728,7 @@ export async function compileDocxBuffer(input: CompileInput): Promise<Buffer> {
     }),
   ];
 
-  const bodyChildren: Paragraph[] = [];
+  const bodyChildren: (Paragraph | Table)[] = [];
   let figureCounter = 0;
 
   for (let i = 0; i < input.sections.length; i++) {

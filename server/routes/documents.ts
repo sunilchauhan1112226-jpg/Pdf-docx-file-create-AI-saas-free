@@ -13,11 +13,14 @@ import {
 } from '../services/documentCompiler.ts';
 import {
   computePageBudget,
+  draftChapterBatch,
   draftDocumentComplete,
   GeminiServiceError,
   generateCoverAndDiagramsInSingleCall,
+  getLastSuccessfulModel,
   humanizeDocumentBatched,
   humanizeRawText,
+  planDocumentOutline,
 } from '../services/gemini.ts';
 import { computeHumanizerMetrics } from '../services/humanizerEngine.ts';
 import type {
@@ -25,11 +28,13 @@ import type {
   CoverMode,
   DiagramKind,
   DocumentBlueprint,
+  DocumentOutlinePlan,
   DocumentSection,
   DocumentTheme,
   ExportFormat,
   GenerateDocumentRequest,
   PipelineStage,
+  PlannedChapter,
   TargetAudience,
   WritingTone,
 } from '../types/document.ts';
@@ -61,7 +66,11 @@ const VALID_AUDIENCES = new Set<TargetAudience>([
 
 const VALID_THEMES = new Set<DocumentTheme>(['editorial', 'swiss', 'monograph']);
 
-function validateGeneratePayload(body: unknown): GenerateDocumentRequest {
+function validateGeneratePayload(
+  body: unknown,
+  options: { requireCoverData?: boolean } = {}
+): GenerateDocumentRequest {
+  const { requireCoverData = true } = options;
   if (!body || typeof body !== 'object') {
     throw new GeminiServiceError('Request body must be a JSON object.', 400, 'INVALID_BODY');
   }
@@ -97,6 +106,30 @@ function validateGeneratePayload(body: unknown): GenerateDocumentRequest {
     typeof raw.authorName === 'string' && raw.authorName.trim()
       ? raw.authorName.trim().slice(0, 80)
       : undefined;
+  const submittedBy =
+    typeof raw.submittedBy === 'string' && raw.submittedBy.trim()
+      ? raw.submittedBy.trim().slice(0, 80)
+      : authorName;
+  const submittedTo =
+    typeof raw.submittedTo === 'string' && raw.submittedTo.trim()
+      ? raw.submittedTo.trim().slice(0, 80)
+      : undefined;
+  const classGrade =
+    typeof raw.classGrade === 'string' && raw.classGrade.trim()
+      ? raw.classGrade.trim().slice(0, 60)
+      : undefined;
+  const subject =
+    typeof raw.subject === 'string' && raw.subject.trim()
+      ? raw.subject.trim().slice(0, 80)
+      : undefined;
+  const rollNumber =
+    typeof raw.rollNumber === 'string' && raw.rollNumber.trim()
+      ? raw.rollNumber.trim().slice(0, 50)
+      : undefined;
+  const submissionDate =
+    typeof raw.submissionDate === 'string' && raw.submissionDate.trim()
+      ? raw.submissionDate.trim().slice(0, 50)
+      : undefined;
   const customInstructions =
     typeof raw.customInstructions === 'string' && raw.customInstructions.trim()
       ? raw.customInstructions.trim().slice(0, 1000)
@@ -122,7 +155,7 @@ function validateGeneratePayload(body: unknown): GenerateDocumentRequest {
       'DESCRIPTION_TOO_LONG'
     );
   }
-  if (coverMode === 'upload' && !uploadedCoverDataUrl) {
+  if (requireCoverData && coverMode === 'upload' && !uploadedCoverDataUrl) {
     throw new GeminiServiceError(
       'Please upload a cover image or switch to Auto-generate Cover.',
       400,
@@ -143,6 +176,12 @@ function validateGeneratePayload(body: unknown): GenerateDocumentRequest {
     theme,
     includeDiagrams,
     authorName,
+    submittedBy,
+    submittedTo,
+    classGrade,
+    subject,
+    rollNumber,
+    submissionDate,
     customInstructions,
   };
 }
@@ -315,6 +354,13 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
       title: draftedBundle.title,
       subtitle: humanized.subtitle,
       authorName: payload.authorName,
+      submittedBy: payload.submittedBy,
+      submittedTo: payload.submittedTo,
+      classGrade: payload.classGrade,
+      subject: payload.subject,
+      rollNumber: payload.rollNumber,
+      submissionDate: payload.submissionDate,
+      targetPages: payload.targetPages,
       blueprint: payload.blueprint,
       theme: payload.theme,
       executiveSummary: humanized.executiveSummary,
@@ -334,6 +380,12 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
       title: draftedBundle.title,
       subtitle: humanized.subtitle,
       authorName: payload.authorName,
+      submittedBy: payload.submittedBy,
+      submittedTo: payload.submittedTo,
+      classGrade: payload.classGrade,
+      subject: payload.subject,
+      rollNumber: payload.rollNumber,
+      submissionDate: payload.submissionDate,
       blueprint: payload.blueprint,
       tone: payload.tone,
       audience: payload.audience,
@@ -399,12 +451,261 @@ documentsRouter.post('/humanize', async (req: Request, res: Response) => {
   }
 });
 
+documentsRouter.post('/documents/draft', async (req: Request, res: Response) => {
+  try {
+    const payload = validateGeneratePayload(req.body, { requireCoverData: false });
+    const preferredModel =
+      typeof req.body?.preferredModel === 'string' ? req.body.preferredModel : undefined;
+    const budget = computePageBudget(payload.targetPages, payload.includeDiagrams);
+
+    if (budget.targetPages <= 8) {
+      const drafted = await draftDocumentComplete(payload, budget, undefined, preferredModel);
+      res.json({
+        mode: 'complete' as const,
+        targetPages: budget.targetPages,
+        budget,
+        ...drafted,
+        modelUsed: getLastSuccessfulModel(),
+      });
+      return;
+    }
+
+    const plan = await planDocumentOutline(payload, budget, undefined, preferredModel);
+    res.json({
+      mode: 'outline' as const,
+      targetPages: budget.targetPages,
+      budget,
+      plan,
+      modelUsed: getLastSuccessfulModel(),
+    });
+  } catch (err) {
+    const status = err instanceof GeminiServiceError ? err.statusCode : 500;
+    const message = err instanceof Error ? err.message : 'Failed to draft document content.';
+    res.status(status).json({ error: message });
+  }
+});
+
+documentsRouter.post('/documents/draft-batch', async (req: Request, res: Response) => {
+  try {
+    const payload = validateGeneratePayload(req.body, { requireCoverData: false });
+    const plan = req.body?.plan as DocumentOutlinePlan | undefined;
+    const batch = req.body?.batch as PlannedChapter[] | undefined;
+    const preferredModel =
+      typeof req.body?.preferredModel === 'string' ? req.body.preferredModel : undefined;
+
+    if (!plan || typeof plan.title !== 'string' || !Array.isArray(batch) || batch.length === 0) {
+      res.status(400).json({ error: 'Invalid chapter batch request.' });
+      return;
+    }
+
+    const budget = computePageBudget(payload.targetPages, payload.includeDiagrams);
+    const sections = await draftChapterBatch(
+      payload,
+      plan,
+      batch,
+      budget,
+      undefined,
+      preferredModel
+    );
+
+    res.json({
+      sections,
+      modelUsed: getLastSuccessfulModel(),
+    });
+  } catch (err) {
+    const status = err instanceof GeminiServiceError ? err.statusCode : 500;
+    const message = err instanceof Error ? err.message : 'Failed to draft chapter batch.';
+    res.status(status).json({ error: message });
+  }
+});
+
+documentsRouter.post('/documents/humanize-batch', async (req: Request, res: Response) => {
+  try {
+    const {
+      subtitle,
+      executiveSummary,
+      sections,
+      tone,
+      audience,
+      preferredModel,
+    } = req.body ?? {};
+
+    if (!Array.isArray(sections) || sections.length === 0) {
+      res.status(400).json({ error: 'No sections provided for humanization.' });
+      return;
+    }
+
+    const safeSections = sections
+      .filter(
+        (s: unknown): s is { heading: string; paragraphs: string[] } =>
+          Boolean(s) &&
+          typeof (s as { heading?: unknown }).heading === 'string' &&
+          Array.isArray((s as { paragraphs?: unknown }).paragraphs)
+      )
+      .map((s) => ({
+        heading: s.heading.trim(),
+        paragraphs: s.paragraphs.map((p) => String(p).trim()).filter(Boolean),
+      }))
+      .filter((s) => s.paragraphs.length > 0);
+
+    if (safeSections.length === 0) {
+      res.status(400).json({ error: 'Sections contain no valid paragraphs.' });
+      return;
+    }
+
+    const safeTone: WritingTone = VALID_TONES.has(tone as WritingTone)
+      ? (tone as WritingTone)
+      : 'direct-editorial';
+    const safeAudience: TargetAudience = VALID_AUDIENCES.has(audience as TargetAudience)
+      ? (audience as TargetAudience)
+      : 'practitioners';
+
+    const humanized = await humanizeDocumentBatched(
+      typeof subtitle === 'string' ? subtitle : '',
+      typeof executiveSummary === 'string' ? executiveSummary : '',
+      safeSections,
+      safeTone,
+      safeAudience,
+      undefined,
+      typeof preferredModel === 'string' ? preferredModel : undefined
+    );
+
+    res.json({
+      ...humanized,
+      modelUsed: getLastSuccessfulModel(),
+    });
+  } catch (err) {
+    const status = err instanceof GeminiServiceError ? err.statusCode : 500;
+    const message = err instanceof Error ? err.message : 'Failed to humanize document batch.';
+    res.status(status).json({ error: message });
+  }
+});
+
+documentsRouter.post('/documents/cover', async (req: Request, res: Response) => {
+  try {
+    const {
+      title,
+      coverVisualConcept,
+      theme,
+      coverMode,
+      uploadedCoverDataUrl,
+      diagramRequests,
+      preferredModel,
+    } = req.body ?? {};
+
+    if (typeof title !== 'string' || !title.trim()) {
+      res.status(400).json({ error: 'Document title is required to generate cover visuals.' });
+      return;
+    }
+
+    const safeTheme: DocumentTheme = VALID_THEMES.has(theme as DocumentTheme)
+      ? (theme as DocumentTheme)
+      : 'editorial';
+    const safeCoverMode: CoverMode = coverMode === 'upload' ? 'upload' : 'auto';
+
+    if (safeCoverMode === 'upload' && (typeof uploadedCoverDataUrl !== 'string' || !uploadedCoverDataUrl)) {
+      res.status(400).json({ error: 'Please upload a cover image or switch to Auto-generate Cover.' });
+      return;
+    }
+
+    const safeDiagramRequests: Array<{
+      sectionIndex: number;
+      heading: string;
+      kind: DiagramKind;
+      brief: string;
+      caption?: string;
+    }> = Array.isArray(diagramRequests)
+      ? diagramRequests
+          .filter(
+            (d: unknown): d is { sectionIndex: number; heading: string; kind: DiagramKind; brief: string; caption?: string } =>
+              Boolean(d) &&
+              typeof (d as { sectionIndex?: unknown }).sectionIndex === 'number' &&
+              typeof (d as { heading?: unknown }).heading === 'string'
+          )
+          .slice(0, 4)
+      : [];
+
+    const needCoverSvg = safeCoverMode !== 'upload';
+    const visualBundle = await generateCoverAndDiagramsInSingleCall({
+      title: title.trim(),
+      visualConcept:
+        typeof coverVisualConcept === 'string' && coverVisualConcept.trim()
+          ? coverVisualConcept.trim()
+          : title.trim(),
+      theme: safeTheme,
+      needCoverSvg,
+      diagramRequests: safeDiagramRequests.map((d) => ({
+        sectionIndex: d.sectionIndex,
+        heading: d.heading,
+        kind: d.kind ?? 'architecture',
+        brief: d.brief || `Visual diagram for ${d.heading}`,
+      })),
+      preferredModel: typeof preferredModel === 'string' ? preferredModel : undefined,
+    });
+
+    let processedCover: ProcessedCoverImage;
+    if (safeCoverMode === 'upload' && typeof uploadedCoverDataUrl === 'string') {
+      processedCover = await processUploadedCoverImage(uploadedCoverDataUrl);
+    } else if (visualBundle.coverSvg) {
+      processedCover = await rasterizeCoverSvg(visualBundle.coverSvg);
+    } else {
+      throw new GeminiServiceError('Cover illustration did not return valid SVG markup.', 502, 'INVALID_SVG');
+    }
+
+    const renderedDiagrams: Array<{
+      sectionIndex: number;
+      title: string;
+      caption: string;
+      kind: DiagramKind;
+      dataUrl: string;
+      width: number;
+      height: number;
+    }> = [];
+
+    for (const diag of visualBundle.diagrams) {
+      const reqMeta = safeDiagramRequests.find((r) => r.sectionIndex === diag.sectionIndex);
+      if (!diag.svg || !reqMeta) continue;
+      try {
+        const raster = await rasterizeDiagramSvg(diag.svg);
+        renderedDiagrams.push({
+          sectionIndex: diag.sectionIndex,
+          title: reqMeta.heading,
+          caption: reqMeta.caption || reqMeta.heading,
+          kind: reqMeta.kind ?? 'architecture',
+          dataUrl: raster.dataUrl,
+          width: raster.width,
+          height: raster.height,
+        });
+      } catch {
+        // Skip invalid individual diagram SVG without failing the document
+      }
+    }
+
+    res.json({
+      coverDataUrl: processedCover.dataUrl,
+      diagrams: renderedDiagrams,
+      modelUsed: getLastSuccessfulModel(),
+    });
+  } catch (err) {
+    const status = err instanceof GeminiServiceError ? err.statusCode : 500;
+    const message = err instanceof Error ? err.message : 'Failed to design cover and figures.';
+    res.status(status).json({ error: message });
+  }
+});
+
 documentsRouter.post('/documents/export', async (req: Request, res: Response) => {
   try {
     const {
       title,
       subtitle,
       authorName,
+      submittedBy,
+      submittedTo,
+      classGrade,
+      subject,
+      rollNumber,
+      submissionDate,
+      targetPages,
       blueprint,
       theme,
       executiveSummary,
@@ -460,10 +761,41 @@ documentsRouter.post('/documents/export', async (req: Request, res: Response) =>
       year: 'numeric',
     });
 
+    const parsedTargetPages =
+      typeof targetPages === 'number' && Number.isFinite(targetPages)
+        ? Math.max(1, Math.min(20, Math.round(targetPages)))
+        : undefined;
+
+    const safeAuthor =
+      typeof authorName === 'string' && authorName.trim() ? authorName.trim().slice(0, 80) : undefined;
+    const safeSubmittedBy =
+      typeof submittedBy === 'string' && submittedBy.trim()
+        ? submittedBy.trim().slice(0, 80)
+        : safeAuthor;
+    const safeSubmittedTo =
+      typeof submittedTo === 'string' && submittedTo.trim() ? submittedTo.trim().slice(0, 80) : undefined;
+    const safeClassGrade =
+      typeof classGrade === 'string' && classGrade.trim() ? classGrade.trim().slice(0, 60) : undefined;
+    const safeSubject =
+      typeof subject === 'string' && subject.trim() ? subject.trim().slice(0, 80) : undefined;
+    const safeRollNumber =
+      typeof rollNumber === 'string' && rollNumber.trim() ? rollNumber.trim().slice(0, 50) : undefined;
+    const safeSubmissionDate =
+      typeof submissionDate === 'string' && submissionDate.trim()
+        ? submissionDate.trim().slice(0, 50)
+        : undefined;
+
     const record = await compileAndStoreTempFile({
       title: title.trim(),
       subtitle: safeSubtitle,
-      authorName: typeof authorName === 'string' && authorName.trim() ? authorName.trim().slice(0, 80) : undefined,
+      authorName: safeAuthor,
+      submittedBy: safeSubmittedBy,
+      submittedTo: safeSubmittedTo,
+      classGrade: safeClassGrade,
+      subject: safeSubject,
+      rollNumber: safeRollNumber,
+      submissionDate: safeSubmissionDate,
+      targetPages: parsedTargetPages,
       blueprint: safeBlueprint,
       theme: safeTheme,
       executiveSummary: safeSummary,
@@ -480,6 +812,18 @@ documentsRouter.post('/documents/export', async (req: Request, res: Response) =>
       fileName: record.fileName,
       fileSizeBytes: record.sizeBytes,
       pageCount: record.pageCount,
+      targetPages: parsedTargetPages,
+      actualPdfPages: record.pageCount,
+      submittedBy: safeSubmittedBy,
+      submittedTo: safeSubmittedTo,
+      classGrade: safeClassGrade,
+      subject: safeSubject,
+      rollNumber: safeRollNumber,
+      submissionDate: safeSubmissionDate,
+      wordCount: metrics.wordCount,
+      readingTimeMinutes: metrics.readingTimeMinutes,
+      humanizerMetrics: metrics,
+      generatedAt: generatedDateLabel,
       downloadToken: record.token,
       downloadUrl: `/api/documents/download/${record.token}`,
       ...(record.inlineBase64

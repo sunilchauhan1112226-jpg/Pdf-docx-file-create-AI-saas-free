@@ -1,5 +1,5 @@
 import { useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
-import { ChevronDown, FileText, Image as ImageIcon, Loader2, Upload, X } from 'lucide-react';
+import { ChevronDown, FileText, GraduationCap, Image as ImageIcon, Loader2, Upload, X } from 'lucide-react';
 import type {
   CoverMode,
   DocumentBlueprint,
@@ -19,6 +19,12 @@ interface ProjectFormProps {
   theme: DocumentTheme;
   includeDiagrams: boolean;
   authorName: string;
+  submittedBy?: string;
+  submittedTo?: string;
+  classGrade?: string;
+  subject?: string;
+  rollNumber?: string;
+  submissionDate?: string;
   customInstructions: string;
   coverMode: CoverMode;
   uploadedCoverDataUrl: string | null;
@@ -34,6 +40,12 @@ interface ProjectFormProps {
   onThemeChange: (theme: DocumentTheme) => void;
   onIncludeDiagramsChange: (include: boolean) => void;
   onAuthorNameChange: (value: string) => void;
+  onSubmittedByChange?: (value: string) => void;
+  onSubmittedToChange?: (value: string) => void;
+  onClassGradeChange?: (value: string) => void;
+  onSubjectChange?: (value: string) => void;
+  onRollNumberChange?: (value: string) => void;
+  onSubmissionDateChange?: (value: string) => void;
   onCustomInstructionsChange: (value: string) => void;
   onCoverModeChange: (mode: CoverMode) => void;
   onUploadedCoverChange: (dataUrl: string | null, fileName: string | null) => void;
@@ -55,6 +67,12 @@ const SAMPLE_IDEAS = [
     description:
       'An offline-first tablet workflow that records two-minute structured bedside handover summaries at nurse shift changes, checks for missing medication or vitals updates, and produces a scannable timeline for the incoming team without adding charting fatigue.',
   },
+  {
+    label: 'Quantum Cryptography',
+    title: 'Post-Quantum Lattice Cryptography in Distributed Ledgers',
+    description:
+      'A comparative assignment analyzing Dilithium and Falcon digital signature schemes against Shor algorithm attacks. Examines lattice hardness assumptions, signature size and verification bandwidth, hardware acceleration trade-offs, and phased protocol migration roadmaps.',
+  },
 ];
 
 const PAGE_QUICK_PICKS = [2, 5, 8, 10, 15];
@@ -63,15 +81,15 @@ const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 function estimateDiagramCount(pages: number, includeDiagrams: boolean): number {
   if (!includeDiagrams) return 0;
-  if (pages <= 3) return 1;
-  if (pages <= 6) return 2;
-  if (pages <= 10) return 3;
-  return 4;
+  if (pages === 2) return 1;
+  const bodyPages = Math.max(1, pages - 1);
+  return Math.min(6, Math.max(1, Math.round(bodyPages * 0.55)));
 }
 
 function estimateWordCount(pages: number, includeDiagrams: boolean): number {
   const diagrams = estimateDiagramCount(pages, includeDiagrams);
-  return Math.max(300, (pages - 1) * 345 - diagrams * 135);
+  const bodyPages = Math.max(1, pages - 1);
+  return Math.max(300, bodyPages * 350 - diagrams * 120);
 }
 
 export function ProjectForm({
@@ -84,6 +102,12 @@ export function ProjectForm({
   theme,
   includeDiagrams,
   authorName,
+  submittedBy = '',
+  submittedTo = '',
+  classGrade = '',
+  subject = '',
+  rollNumber = '',
+  submissionDate = '',
   customInstructions,
   coverMode,
   uploadedCoverDataUrl,
@@ -99,6 +123,12 @@ export function ProjectForm({
   onThemeChange,
   onIncludeDiagramsChange,
   onAuthorNameChange,
+  onSubmittedByChange,
+  onSubmittedToChange,
+  onClassGradeChange,
+  onSubjectChange,
+  onRollNumberChange,
+  onSubmissionDateChange,
   onCustomInstructionsChange,
   onCoverModeChange,
   onUploadedCoverChange,
@@ -110,6 +140,40 @@ export function ProjectForm({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAcademicDetails, setShowAcademicDetails] = useState(
+    Boolean(submittedBy || submittedTo || classGrade || subject || rollNumber || submissionDate)
+  );
+
+  function optimizeImageDataUrl(rawDataUrl: string, mimeType: string): Promise<string> {
+    return new Promise((resolve) => {
+      if (rawDataUrl.length <= 450_000) {
+        resolve(rawDataUrl);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        const maxW = 1200;
+        const maxH = 800;
+        const scale = Math.min(maxW / img.width, maxH / img.height, 1);
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const outMime = mimeType === 'image/png' && rawDataUrl.length < 700_000 ? 'image/png' : 'image/jpeg';
+        const optimized = canvas.toDataURL(outMime, 0.88);
+        resolve(optimized.length < rawDataUrl.length ? optimized : rawDataUrl);
+      };
+      img.onerror = () => resolve(rawDataUrl);
+      img.src = rawDataUrl;
+    });
+  }
 
   function handleFileSelected(file: File | undefined) {
     setUploadError(null);
@@ -125,9 +189,10 @@ export function ProjectForm({
     }
 
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       if (typeof reader.result === 'string') {
-        onUploadedCoverChange(reader.result, file.name);
+        const optimized = await optimizeImageDataUrl(reader.result, file.type);
+        onUploadedCoverChange(optimized, file.name);
         onCoverModeChange('upload');
       }
     };
@@ -499,6 +564,133 @@ export function ProjectForm({
                 {uploadError}
               </p>
             )}
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible Academic & Assignment Credentials (Optional) */}
+      <div className="border-t border-slate-100 pt-3">
+        <button
+          type="button"
+          onClick={() => setShowAcademicDetails(!showAcademicDetails)}
+          className="flex w-full items-center justify-between text-xs font-semibold text-slate-700 hover:text-slate-900 py-1 transition-colors group"
+        >
+          <div className="flex items-center gap-2">
+            <GraduationCap className="h-4 w-4 text-blue-600 group-hover:text-blue-700" aria-hidden="true" />
+            <span>Academic &amp; Cover Credentials</span>
+            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-500">
+              Optional
+            </span>
+          </div>
+          <ChevronDown
+            className={`h-4 w-4 text-slate-500 transition-transform ${showAcademicDetails ? 'rotate-180' : ''}`}
+            aria-hidden="true"
+          />
+        </button>
+
+        {showAcademicDetails && (
+          <div className="mt-3 flex flex-col gap-3 rounded-lg border border-slate-200/80 bg-slate-50/50 p-3.5">
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              Fill in only the credentials you want featured in the cover block. Blank fields are strictly omitted without leaving empty placeholders.
+            </p>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="flex flex-col gap-1">
+                <label htmlFor="submitted-by" className="text-xs font-medium text-slate-700">
+                  Student Name / Submitted By
+                </label>
+                <input
+                  id="submitted-by"
+                  type="text"
+                  value={submittedBy}
+                  maxLength={80}
+                  disabled={isGenerating}
+                  onChange={(e) => onSubmittedByChange?.(e.target.value)}
+                  placeholder="e.g., Alex Morgan"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="submitted-to" className="text-xs font-medium text-slate-700">
+                  Instructor / Submitted To
+                </label>
+                <input
+                  id="submitted-to"
+                  type="text"
+                  value={submittedTo}
+                  maxLength={80}
+                  disabled={isGenerating}
+                  onChange={(e) => onSubmittedToChange?.(e.target.value)}
+                  placeholder="e.g., Prof. Sarah Jenkins"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="subject-course" className="text-xs font-medium text-slate-700">
+                  Subject / Course Name
+                </label>
+                <input
+                  id="subject-course"
+                  type="text"
+                  value={subject}
+                  maxLength={80}
+                  disabled={isGenerating}
+                  onChange={(e) => onSubjectChange?.(e.target.value)}
+                  placeholder="e.g., CS-401 Distributed Systems"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="class-grade" className="text-xs font-medium text-slate-700">
+                  Class / Semester
+                </label>
+                <input
+                  id="class-grade"
+                  type="text"
+                  value={classGrade}
+                  maxLength={60}
+                  disabled={isGenerating}
+                  onChange={(e) => onClassGradeChange?.(e.target.value)}
+                  placeholder="e.g., B.Tech Final Year (Sem 8)"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="roll-number" className="text-xs font-medium text-slate-700">
+                  Roll No. / Student ID
+                </label>
+                <input
+                  id="roll-number"
+                  type="text"
+                  value={rollNumber}
+                  maxLength={50}
+                  disabled={isGenerating}
+                  onChange={(e) => onRollNumberChange?.(e.target.value)}
+                  placeholder="e.g., 2024-CS-0842"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="submission-date" className="text-xs font-medium text-slate-700">
+                  Submission Date
+                </label>
+                <input
+                  id="submission-date"
+                  type="text"
+                  value={submissionDate}
+                  maxLength={50}
+                  disabled={isGenerating}
+                  onChange={(e) => onSubmissionDateChange?.(e.target.value)}
+                  placeholder="e.g., October 14, 2026 or today"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                />
+              </div>
+            </div>
           </div>
         )}
       </div>

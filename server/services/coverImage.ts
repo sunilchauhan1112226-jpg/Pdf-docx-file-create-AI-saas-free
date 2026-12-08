@@ -37,7 +37,7 @@ export async function rasterizeCoverSvg(rawSvg: string): Promise<ProcessedCoverI
   try {
     const pngBuffer = await sharp(Buffer.from(safeSvg, 'utf-8'), { density: 150 })
       .resize(1200, 720, { fit: 'cover' })
-      .png({ quality: 92 })
+      .png({ compressionLevel: 9 })
       .toBuffer();
 
     const meta = await sharp(pngBuffer).metadata();
@@ -59,7 +59,7 @@ export async function rasterizeDiagramSvg(rawSvg: string): Promise<ProcessedCove
   try {
     const pngBuffer = await sharp(Buffer.from(safeSvg, 'utf-8'), { density: 150 })
       .resize(1120, 560, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } })
-      .png({ quality: 92 })
+      .png({ compressionLevel: 9 })
       .toBuffer();
 
     const meta = await sharp(pngBuffer).metadata();
@@ -96,20 +96,27 @@ export async function processUploadedCoverImage(dataUrl: string): Promise<Proces
   }
 
   try {
-    const pngBuffer = await sharp(rawBuffer)
+    const resizedPipeline = sharp(rawBuffer)
       .rotate()
-      .resize(1200, 800, { fit: 'inside', withoutEnlargement: true })
-      .png({ quality: 92 })
-      .toBuffer();
+      .resize(1200, 800, { fit: 'inside', withoutEnlargement: true });
 
+    const pngBuffer = await resizedPipeline.clone().png({ compressionLevel: 9 }).toBuffer();
     const meta = await sharp(pngBuffer).metadata();
     if (!meta.width || !meta.height) {
       throw new GeminiServiceError('Could not read uploaded image dimensions.', 400, 'CORRUPT_IMAGE');
     }
 
+    let previewDataUrl: string;
+    if (pngBuffer.length > 450 * 1024) {
+      const jpegBuffer = await resizedPipeline.clone().jpeg({ quality: 86, mozjpeg: true }).toBuffer();
+      previewDataUrl = `data:image/jpeg;base64,${jpegBuffer.toString('base64')}`;
+    } else {
+      previewDataUrl = `data:image/png;base64,${pngBuffer.toString('base64')}`;
+    }
+
     return {
       pngBuffer,
-      dataUrl: `data:image/png;base64,${pngBuffer.toString('base64')}`,
+      dataUrl: previewDataUrl,
       width: meta.width,
       height: meta.height,
     };
