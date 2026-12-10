@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { Router, type Request, type Response } from 'express';
 import {
+  buildFallbackDiagramSvg,
   processUploadedCoverImage,
   rasterizeCoverSvg,
   rasterizeDiagramSvg,
@@ -15,6 +16,7 @@ import {
   computePageBudget,
   draftChapterBatch,
   draftDocumentComplete,
+  enrichTopicBrief,
   GeminiServiceError,
   generateCoverAndDiagramsInSingleCall,
   getLastSuccessfulModel,
@@ -26,6 +28,7 @@ import { computeHumanizerMetrics } from '../services/humanizerEngine.ts';
 import type {
   CompiledDocumentResult,
   CoverMode,
+  DesignBlueprint,
   DiagramKind,
   DocumentBlueprint,
   DocumentOutlinePlan,
@@ -35,6 +38,8 @@ import type {
   GenerateDocumentRequest,
   PipelineStage,
   PlannedChapter,
+  SectionCallout,
+  SectionTable,
   TargetAudience,
   WritingTone,
 } from '../types/document.ts';
@@ -64,7 +69,13 @@ const VALID_AUDIENCES = new Set<TargetAudience>([
   'investors',
 ]);
 
-const VALID_THEMES = new Set<DocumentTheme>(['editorial', 'swiss', 'monograph']);
+const VALID_THEMES = new Set<DocumentTheme>([
+  'editorial',
+  'swiss',
+  'monograph',
+  'executive',
+  'modern-tech',
+]);
 
 function validateGeneratePayload(
   body: unknown,
@@ -102,6 +113,10 @@ function validateGeneratePayload(
     : 'editorial';
 
   const includeDiagrams = typeof raw.includeDiagrams === 'boolean' ? raw.includeDiagrams : true;
+  const diagramCountOverride =
+    typeof raw.diagramCountOverride === 'number' && Number.isFinite(raw.diagramCountOverride)
+      ? Math.min(7, Math.max(0, Math.round(raw.diagramCountOverride)))
+      : undefined;
   const authorName =
     typeof raw.authorName === 'string' && raw.authorName.trim()
       ? raw.authorName.trim().slice(0, 80)
@@ -175,6 +190,7 @@ function validateGeneratePayload(
     audience,
     theme,
     includeDiagrams,
+    diagramCountOverride,
     authorName,
     submittedBy,
     submittedTo,
@@ -229,7 +245,11 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
 
   try {
     // Stage 1: Outline + Drafting (1 call for <=8 pages)
-    const budget = computePageBudget(payload.targetPages, payload.includeDiagrams);
+    const budget = computePageBudget(
+      payload.targetPages,
+      payload.includeDiagrams,
+      payload.diagramCountOverride
+    );
     emitStage(
       res,
       'drafting',
@@ -257,7 +277,7 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
     );
     if (aborted) return;
 
-    // Stage 3: Cover Artwork & Optional Inline Chapter Diagrams (1 single call)
+    // Stage 3: Cover Artwork & Optional Inline Chapter Diagrams
     emitStage(
       res,
       'cover',
@@ -268,7 +288,10 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
 
     const finalSections: DocumentSection[] = humanized.sections.map((sec) => ({
       heading: sec.heading,
+      ...(sec.subheading ? { subheading: sec.subheading } : {}),
       paragraphs: sec.paragraphs,
+      ...(sec.callout ? { callout: sec.callout } : {}),
+      ...(sec.table ? { table: sec.table } : {}),
     }));
 
     const diagramRequests: Array<{
@@ -296,6 +319,7 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
       title: draftedBundle.title,
       visualConcept: draftedBundle.coverVisualConcept,
       theme: payload.theme,
+      designBlueprint: draftedBundle.designBlueprint,
       needCoverSvg,
       diagramRequests,
       onStatusUpdate: (msg) => emitStage(res, 'cover', msg),
@@ -311,22 +335,37 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
       throw new GeminiServiceError('Cover illustration did not return valid SVG markup.', 502, 'INVALID_SVG');
     }
 
-    for (const diag of visualBundle.diagrams) {
-      const targetSec = finalSections[diag.sectionIndex];
-      const chapterMeta = draftedBundle.chapters[diag.sectionIndex];
-      if (!targetSec || !diag.svg) continue;
-      try {
-        const raster = await rasterizeDiagramSvg(diag.svg);
+    for (const reqDiag of diagramRequests) {
+      const targetSec = finalSections[reqDiag.sectionIndex];
+      const chapterMeta = draftedBundle.chapters[reqDiag.sectionIndex];
+      if (!targetSec) continue;
+      const diag = visualBundle.diagrams.find((d) => d.sectionIndex === reqDiag.sectionIndex);
+      let raster: ProcessedCoverImage | null = null;
+      if (diag?.svg) {
+        try {
+          raster = await rasterizeDiagramSvg(diag.svg);
+        } catch {
+          raster = null;
+        }
+      }
+      if (!raster) {
+        const fallbackSvg = buildFallbackDiagramSvg({
+          heading: reqDiag.heading,
+          kind: reqDiag.kind,
+          primaryHex: draftedBundle.designBlueprint?.primaryHex,
+          secondaryHex: draftedBundle.designBlueprint?.secondaryHex,
+        });
+        raster = await rasterizeDiagramSvg(fallbackSvg).catch(() => null);
+      }
+      if (raster) {
         targetSec.diagram = {
           title: targetSec.heading,
           caption: chapterMeta?.diagramCaption || targetSec.heading,
-          kind: chapterMeta?.diagramKind ?? 'architecture',
+          kind: reqDiag.kind,
           dataUrl: raster.dataUrl,
           width: raster.width,
           height: raster.height,
         };
-      } catch {
-        // Skip individual diagram if SVG fails to rasterize cleanly
       }
     }
     if (aborted) return;
@@ -363,6 +402,7 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
       targetPages: payload.targetPages,
       blueprint: payload.blueprint,
       theme: payload.theme,
+      designBlueprint: draftedBundle.designBlueprint,
       executiveSummary: humanized.executiveSummary,
       sections: finalSections,
       cover: processedCover,
@@ -390,6 +430,7 @@ documentsRouter.post('/documents/generate', async (req: Request, res: Response) 
       tone: payload.tone,
       audience: payload.audience,
       theme: payload.theme,
+      designBlueprint: draftedBundle.designBlueprint,
       targetPages: budget.targetPages,
       actualPdfPages: tempRecord.pageCount,
       executiveSummary: humanized.executiveSummary,
@@ -451,12 +492,46 @@ documentsRouter.post('/humanize', async (req: Request, res: Response) => {
   }
 });
 
+documentsRouter.post('/documents/enrich-brief', async (req: Request, res: Response) => {
+  try {
+    const { title, description, blueprint, subject, audience } = req.body ?? {};
+    if (typeof title !== 'string' || title.trim().length < 2) {
+      res.status(400).json({ error: 'Please enter a project title before researching the topic.' });
+      return;
+    }
+
+    const safeBlueprint: DocumentBlueprint = VALID_BLUEPRINTS.has(blueprint as DocumentBlueprint)
+      ? (blueprint as DocumentBlueprint)
+      : 'technical-proposal';
+    const safeAudience: TargetAudience = VALID_AUDIENCES.has(audience as TargetAudience)
+      ? (audience as TargetAudience)
+      : 'practitioners';
+
+    const result = await enrichTopicBrief({
+      title: title.trim().slice(0, 160),
+      description: typeof description === 'string' ? description.trim().slice(0, 4000) : undefined,
+      blueprint: safeBlueprint,
+      subject: typeof subject === 'string' ? subject.trim().slice(0, 80) : undefined,
+      audience: safeAudience,
+    });
+    res.json(result);
+  } catch (err) {
+    const status = err instanceof GeminiServiceError ? err.statusCode : 500;
+    const message = err instanceof Error ? err.message : 'Failed to research topic brief.';
+    res.status(status).json({ error: message });
+  }
+});
+
 documentsRouter.post('/documents/draft', async (req: Request, res: Response) => {
   try {
     const payload = validateGeneratePayload(req.body, { requireCoverData: false });
     const preferredModel =
       typeof req.body?.preferredModel === 'string' ? req.body.preferredModel : undefined;
-    const budget = computePageBudget(payload.targetPages, payload.includeDiagrams);
+    const budget = computePageBudget(
+      payload.targetPages,
+      payload.includeDiagrams,
+      payload.diagramCountOverride
+    );
 
     if (budget.targetPages <= 8) {
       const drafted = await draftDocumentComplete(payload, budget, undefined, preferredModel);
@@ -498,7 +573,11 @@ documentsRouter.post('/documents/draft-batch', async (req: Request, res: Respons
       return;
     }
 
-    const budget = computePageBudget(payload.targetPages, payload.includeDiagrams);
+    const budget = computePageBudget(
+      payload.targetPages,
+      payload.includeDiagrams,
+      payload.diagramCountOverride
+    );
     const sections = await draftChapterBatch(
       payload,
       plan,
@@ -537,14 +616,29 @@ documentsRouter.post('/documents/humanize-batch', async (req: Request, res: Resp
 
     const safeSections = sections
       .filter(
-        (s: unknown): s is { heading: string; paragraphs: string[] } =>
+        (s: unknown): s is {
+          heading: string;
+          subheading?: string;
+          paragraphs: string[];
+          callout?: SectionCallout;
+          table?: SectionTable;
+        } =>
           Boolean(s) &&
           typeof (s as { heading?: unknown }).heading === 'string' &&
           Array.isArray((s as { paragraphs?: unknown }).paragraphs)
       )
       .map((s) => ({
         heading: s.heading.trim(),
+        ...(typeof s.subheading === 'string' && s.subheading.trim()
+          ? { subheading: s.subheading.trim() }
+          : {}),
         paragraphs: s.paragraphs.map((p) => String(p).trim()).filter(Boolean),
+        ...(s.callout && typeof s.callout.title === 'string' && typeof s.callout.body === 'string'
+          ? { callout: s.callout }
+          : {}),
+        ...(s.table && Array.isArray(s.table.headers) && Array.isArray(s.table.rows)
+          ? { table: s.table }
+          : {}),
       }))
       .filter((s) => s.paragraphs.length > 0);
 
@@ -587,6 +681,7 @@ documentsRouter.post('/documents/cover', async (req: Request, res: Response) => 
       title,
       coverVisualConcept,
       theme,
+      designBlueprint,
       coverMode,
       uploadedCoverDataUrl,
       diagramRequests,
@@ -602,6 +697,10 @@ documentsRouter.post('/documents/cover', async (req: Request, res: Response) => 
       ? (theme as DocumentTheme)
       : 'editorial';
     const safeCoverMode: CoverMode = coverMode === 'upload' ? 'upload' : 'auto';
+    const safeDesignBlueprint: DesignBlueprint | undefined =
+      designBlueprint && typeof designBlueprint === 'object'
+        ? (designBlueprint as DesignBlueprint)
+        : undefined;
 
     if (safeCoverMode === 'upload' && (typeof uploadedCoverDataUrl !== 'string' || !uploadedCoverDataUrl)) {
       res.status(400).json({ error: 'Please upload a cover image or switch to Auto-generate Cover.' });
@@ -622,7 +721,7 @@ documentsRouter.post('/documents/cover', async (req: Request, res: Response) => 
               typeof (d as { sectionIndex?: unknown }).sectionIndex === 'number' &&
               typeof (d as { heading?: unknown }).heading === 'string'
           )
-          .slice(0, 4)
+          .slice(0, 7)
       : [];
 
     const needCoverSvg = safeCoverMode !== 'upload';
@@ -633,6 +732,7 @@ documentsRouter.post('/documents/cover', async (req: Request, res: Response) => 
           ? coverVisualConcept.trim()
           : title.trim(),
       theme: safeTheme,
+      designBlueprint: safeDesignBlueprint,
       needCoverSvg,
       diagramRequests: safeDiagramRequests.map((d) => ({
         sectionIndex: d.sectionIndex,
@@ -662,13 +762,28 @@ documentsRouter.post('/documents/cover', async (req: Request, res: Response) => 
       height: number;
     }> = [];
 
-    for (const diag of visualBundle.diagrams) {
-      const reqMeta = safeDiagramRequests.find((r) => r.sectionIndex === diag.sectionIndex);
-      if (!diag.svg || !reqMeta) continue;
-      try {
-        const raster = await rasterizeDiagramSvg(diag.svg);
+    for (const reqMeta of safeDiagramRequests) {
+      const diag = visualBundle.diagrams.find((d) => d.sectionIndex === reqMeta.sectionIndex);
+      let raster: ProcessedCoverImage | null = null;
+      if (diag?.svg) {
+        try {
+          raster = await rasterizeDiagramSvg(diag.svg);
+        } catch {
+          raster = null;
+        }
+      }
+      if (!raster) {
+        const fallbackSvg = buildFallbackDiagramSvg({
+          heading: reqMeta.heading,
+          kind: reqMeta.kind ?? 'architecture',
+          primaryHex: safeDesignBlueprint?.primaryHex,
+          secondaryHex: safeDesignBlueprint?.secondaryHex,
+        });
+        raster = await rasterizeDiagramSvg(fallbackSvg).catch(() => null);
+      }
+      if (raster) {
         renderedDiagrams.push({
-          sectionIndex: diag.sectionIndex,
+          sectionIndex: reqMeta.sectionIndex,
           title: reqMeta.heading,
           caption: reqMeta.caption || reqMeta.heading,
           kind: reqMeta.kind ?? 'architecture',
@@ -676,8 +791,6 @@ documentsRouter.post('/documents/cover', async (req: Request, res: Response) => 
           width: raster.width,
           height: raster.height,
         });
-      } catch {
-        // Skip invalid individual diagram SVG without failing the document
       }
     }
 
@@ -708,6 +821,7 @@ documentsRouter.post('/documents/export', async (req: Request, res: Response) =>
       targetPages,
       blueprint,
       theme,
+      designBlueprint,
       executiveSummary,
       sections,
       coverDataUrl,
@@ -734,6 +848,10 @@ documentsRouter.post('/documents/export', async (req: Request, res: Response) =>
     const safeTheme: DocumentTheme = VALID_THEMES.has(theme as DocumentTheme)
       ? (theme as DocumentTheme)
       : 'editorial';
+    const safeDesignBlueprint: DesignBlueprint | undefined =
+      designBlueprint && typeof designBlueprint === 'object'
+        ? (designBlueprint as DesignBlueprint)
+        : undefined;
     const processedCover = await processUploadedCoverImage(coverDataUrl);
 
     const safeSections: DocumentSection[] = sections
@@ -745,7 +863,26 @@ documentsRouter.post('/documents/export', async (req: Request, res: Response) =>
       )
       .map((s) => ({
         heading: s.heading.trim(),
+        ...(typeof s.subheading === 'string' && s.subheading.trim()
+          ? { subheading: s.subheading.trim() }
+          : {}),
         paragraphs: s.paragraphs.map((p) => String(p).trim()).filter(Boolean),
+        ...(s.callout && typeof s.callout.title === 'string' && typeof s.callout.body === 'string'
+          ? { callout: { title: s.callout.title.trim(), body: s.callout.body.trim() } }
+          : {}),
+        ...(s.table && Array.isArray(s.table.headers) && Array.isArray(s.table.rows)
+          ? {
+              table: {
+                ...(typeof s.table.caption === 'string' && s.table.caption.trim()
+                  ? { caption: s.table.caption.trim() }
+                  : {}),
+                headers: s.table.headers.map((h) => String(h).trim()).filter(Boolean),
+                rows: s.table.rows.map((r) =>
+                  Array.isArray(r) ? r.map((cell) => String(cell ?? '').trim()) : []
+                ),
+              },
+            }
+          : {}),
         diagram:
           s.diagram && typeof s.diagram.dataUrl === 'string' && s.diagram.dataUrl.startsWith('data:image/png;base64,')
             ? s.diagram
@@ -798,6 +935,7 @@ documentsRouter.post('/documents/export', async (req: Request, res: Response) =>
       targetPages: parsedTargetPages,
       blueprint: safeBlueprint,
       theme: safeTheme,
+      designBlueprint: safeDesignBlueprint,
       executiveSummary: safeSummary,
       sections: safeSections,
       cover: processedCover,
@@ -820,6 +958,7 @@ documentsRouter.post('/documents/export', async (req: Request, res: Response) =>
       subject: safeSubject,
       rollNumber: safeRollNumber,
       submissionDate: safeSubmissionDate,
+      designBlueprint: safeDesignBlueprint,
       wordCount: metrics.wordCount,
       readingTimeMinutes: metrics.readingTimeMinutes,
       humanizerMetrics: metrics,

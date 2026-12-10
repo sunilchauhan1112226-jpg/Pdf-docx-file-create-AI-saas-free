@@ -11,6 +11,13 @@ export interface ProcessedCoverImage {
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 const ALLOWED_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i;
 
+function xmlEscapeText(str: string): string {
+  return str
+    .replace(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export function sanitizeSvgMarkup(rawSvg: string, options: { stripText: boolean }): string {
   let cleaned = rawSvg
     .replace(/<script[\s\S]*?<\/script>/gi, '')
@@ -20,15 +27,63 @@ export function sanitizeSvgMarkup(rawSvg: string, options: { stripText: boolean 
     .replace(/(?:xlink:)?href\s*=\s*(?:"\s*(?:https?:|javascript:|data:)[^"]*"|'\s*(?:https?:|javascript:|data:)[^']*')/gi, '')
     .trim();
 
+  const startIdx = cleaned.search(/<svg\b/i);
+  const endIdx = cleaned.toLowerCase().lastIndexOf('</svg>');
+  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) {
+    throw new GeminiServiceError('Invalid SVG artwork markup.', 502, 'INVALID_SVG');
+  }
+  cleaned = cleaned.slice(startIdx, endIdx + 6).trim();
+
+  // Escape any unescaped ampersands that crash librsvg XML parser
+  cleaned = cleaned.replace(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/g, '&amp;');
+
+  if (!/xmlns\s*=/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+
   if (options.stripText) {
     cleaned = cleaned.replace(/<text[\s\S]*?<\/text>/gi, '');
   }
 
-  if (!cleaned.toLowerCase().startsWith('<svg') || !cleaned.toLowerCase().endsWith('</svg>')) {
-    throw new GeminiServiceError('Invalid SVG artwork markup.', 502, 'INVALID_SVG');
-  }
-
   return cleaned;
+}
+
+export function buildFallbackDiagramSvg(params: {
+  heading: string;
+  kind: string;
+  primaryHex?: string;
+  secondaryHex?: string;
+}): string {
+  const primary = `#${(params.primaryHex || '1B365D').replace('#', '')}`;
+  const accent = `#${(params.secondaryHex || '2563EB').replace('#', '')}`;
+  const title = xmlEscapeText(params.heading.slice(0, 56));
+  const subtitle = xmlEscapeText(params.kind.toUpperCase());
+
+  return [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560">',
+    '<rect width="1120" height="560" fill="#FFFFFF"/>',
+    `<rect x="48" y="36" width="1024" height="44" rx="6" fill="#F4F6F9"/>`,
+    `<rect x="48" y="36" width="6" height="44" rx="2" fill="${primary}"/>`,
+    `<text x="72" y="64" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="16" font-weight="bold" fill="${primary}">${title}</text>`,
+    `<text x="1048" y="64" text-anchor="end" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="12" font-weight="bold" fill="${accent}">${subtitle}</text>`,
+    `<rect x="80" y="140" width="260" height="150" rx="10" fill="#F4F6F9" stroke="${primary}" stroke-width="2"/>`,
+    `<rect x="430" y="140" width="260" height="150" rx="10" fill="#F4F6F9" stroke="${accent}" stroke-width="2"/>`,
+    `<rect x="780" y="140" width="260" height="150" rx="10" fill="#F4F6F9" stroke="${primary}" stroke-width="2"/>`,
+    `<line x1="340" y1="215" x2="424" y2="215" stroke="${accent}" stroke-width="2.5"/>`,
+    `<polygon points="424,209 434,215 424,221" fill="${accent}"/>`,
+    `<line x1="690" y1="215" x2="774" y2="215" stroke="${accent}" stroke-width="2.5"/>`,
+    `<polygon points="774,209 784,215 774,221" fill="${accent}"/>`,
+    `<text x="210" y="205" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="15" font-weight="bold" fill="${primary}">01 · Input &amp; Context</text>`,
+    `<text x="210" y="232" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="12" fill="#595959">Domain Constraints</text>`,
+    `<text x="560" y="205" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="15" font-weight="bold" fill="${accent}">02 · Core Architecture</text>`,
+    `<text x="560" y="232" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="12" fill="#595959">Execution Mechanism</text>`,
+    `<text x="910" y="205" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="15" font-weight="bold" fill="${primary}">03 · Verified Outcome</text>`,
+    `<text x="910" y="232" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="12" fill="#595959">Measurable Impact</text>`,
+    `<rect x="80" y="340" width="960" height="120" rx="8" fill="#F9FAFB" stroke="#D9D9D9" stroke-width="1.5"/>`,
+    `<text x="560" y="395" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="bold" fill="${primary}">Structured Analytical Synthesis</text>`,
+    `<text x="560" y="422" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="12" fill="#595959">${title}</text>`,
+    '</svg>',
+  ].join('');
 }
 
 export async function rasterizeCoverSvg(rawSvg: string): Promise<ProcessedCoverImage> {

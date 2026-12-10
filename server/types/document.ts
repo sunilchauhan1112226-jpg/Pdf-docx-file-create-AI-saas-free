@@ -22,9 +22,36 @@ export type TargetAudience =
   | 'general-readers'
   | 'investors';
 
-export type DocumentTheme = 'editorial' | 'swiss' | 'monograph';
+export type DocumentTheme =
+  | 'editorial'
+  | 'swiss'
+  | 'monograph'
+  | 'executive'
+  | 'modern-tech';
 
 export type DiagramKind = 'architecture' | 'flowchart' | 'timeline' | 'comparison' | 'data-chart';
+
+export interface DesignBlueprint {
+  archetype: string;
+  primaryHex: string;
+  secondaryHex: string;
+  neutralTextHex: string;
+  headingFont: string;
+  bodyFont: string;
+  domainVisualIdentity: string;
+  confidentialityLabel?: string;
+}
+
+export interface SectionCallout {
+  title: string;
+  body: string;
+}
+
+export interface SectionTable {
+  caption?: string;
+  headers: string[];
+  rows: string[][];
+}
 
 export interface SectionDiagram {
   title: string;
@@ -37,17 +64,23 @@ export interface SectionDiagram {
 
 export interface DocumentSection {
   heading: string;
+  subheading?: string;
   paragraphs: string[];
+  callout?: SectionCallout;
+  table?: SectionTable;
   diagram?: SectionDiagram;
 }
 
 export interface PlannedChapter {
   heading: string;
+  subheading?: string;
   focusPoints: string[];
   includeDiagram: boolean;
   diagramKind?: DiagramKind;
   diagramBrief?: string;
   diagramCaption?: string;
+  includeCallout?: boolean;
+  includeTable?: boolean;
 }
 
 export interface DocumentOutlinePlan {
@@ -55,6 +88,7 @@ export interface DocumentOutlinePlan {
   subtitle: string;
   executiveSummary: string;
   coverVisualConcept: string;
+  designBlueprint?: DesignBlueprint;
   chapters: PlannedChapter[];
 }
 
@@ -85,6 +119,7 @@ export interface CompiledDocumentResult extends AcademicMetadata {
   tone: WritingTone;
   audience: TargetAudience;
   theme: DocumentTheme;
+  designBlueprint?: DesignBlueprint;
   targetPages: number;
   actualPdfPages?: number;
   executiveSummary: string;
@@ -116,6 +151,7 @@ export interface GenerateDocumentRequest extends AcademicMetadata {
   audience: TargetAudience;
   theme: DocumentTheme;
   includeDiagrams: boolean;
+  diagramCountOverride?: number;
   authorName?: string;
   customInstructions?: string;
 }

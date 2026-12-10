@@ -5,11 +5,12 @@ import { DocumentPreview } from './components/DocumentPreview';
 import { PipelineProgress } from './components/PipelineProgress';
 import { ProjectForm } from './components/ProjectForm';
 import { TopNav } from './components/TopNav';
-import { apiUrl, readApiErrorMessage } from './lib/api';
+import { apiFetchJson, apiUrl, readApiErrorMessage } from './lib/api';
 import type {
   CachedExportBlob,
   CompiledDocumentResult,
   CoverMode,
+  DesignBlueprint,
   DiagramKind,
   DocumentBlueprint,
   DocumentSection,
@@ -17,7 +18,9 @@ import type {
   ExportFormat,
   HumanizerMetrics,
   PipelineProgressState,
+  SectionCallout,
   SectionDiagram,
+  SectionTable,
   TargetAudience,
   WritingTone,
 } from './types/document';
@@ -31,6 +34,7 @@ export default function App() {
   const [audience, setAudience] = useState<TargetAudience>('practitioners');
   const [theme, setTheme] = useState<DocumentTheme>('editorial');
   const [includeDiagrams, setIncludeDiagrams] = useState(true);
+  const [diagramCountOverride, setDiagramCountOverride] = useState<number | undefined>(undefined);
   const [authorName, setAuthorName] = useState('');
   const [submittedBy, setSubmittedBy] = useState('');
   const [submittedTo, setSubmittedTo] = useState('');
@@ -44,6 +48,8 @@ export default function App() {
   const [uploadedCoverName, setUploadedCoverName] = useState<string | null>(null);
   const [format, setFormat] = useState<ExportFormat>('pdf');
 
+  const [isEnriching, setIsEnriching] = useState(false);
+  const [enrichError, setEnrichError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [progress, setProgress] = useState<PipelineProgressState | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -89,6 +95,7 @@ export default function App() {
     setAudience('practitioners');
     setTheme('editorial');
     setIncludeDiagrams(true);
+    setDiagramCountOverride(undefined);
     setAuthorName('');
     setSubmittedBy('');
     setSubmittedTo('');
@@ -101,10 +108,44 @@ export default function App() {
     setUploadedCoverDataUrl(null);
     setUploadedCoverName(null);
     setFormat('pdf');
+    setEnrichError(null);
     setProgress(null);
     setErrorMessage(null);
     setResult(null);
     setIsManuscriptEdited(false);
+  }
+
+  async function handleEnrichBrief() {
+    if (isGenerating || isEnriching || title.trim().length < 2) return;
+    setEnrichError(null);
+    setIsEnriching(true);
+    try {
+      const data = await apiFetchJson<{ enrichedBrief?: string }>(
+        '/api/documents/enrich-brief',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: title.trim(),
+            description: description.trim() || undefined,
+            blueprint,
+            subject: subject.trim() || undefined,
+            audience,
+          }),
+        },
+        'Could not research topic brief'
+      );
+      if (!data.enrichedBrief) {
+        throw new Error('Topic research returned an empty response.');
+      }
+      setDescription(data.enrichedBrief);
+    } catch (err) {
+      setEnrichError(
+        err instanceof Error ? err.message : 'Failed to research and expand the topic brief.'
+      );
+    } finally {
+      setIsEnriching(false);
+    }
   }
 
   function handleCancel() {
@@ -120,16 +161,16 @@ export default function App() {
     signal: AbortSignal,
     fallbackMessage: string
   ): Promise<T> {
-    const response = await fetch(apiUrl(path), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal,
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok) {
-      throw new Error(await readApiErrorMessage(response, fallbackMessage));
-    }
-    return (await response.json()) as T;
+    return apiFetchJson<T>(
+      path,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify(payload),
+      },
+      fallbackMessage
+    );
   }
 
   async function handleGenerate() {
@@ -157,8 +198,17 @@ export default function App() {
       subtitle: string;
       executiveSummary: string;
       coverVisualConcept: string;
+      designBlueprint?: DesignBlueprint;
       chapters: PlannedChapterPayload[];
     }
+
+    type DraftedSectionPayload = {
+      heading: string;
+      subheading?: string;
+      paragraphs: string[];
+      callout?: SectionCallout;
+      table?: SectionTable;
+    };
 
     const safeAuthor = authorName.trim() || undefined;
     const safeSubmittedBy = submittedBy.trim() || safeAuthor;
@@ -177,6 +227,9 @@ export default function App() {
       audience,
       theme,
       includeDiagrams,
+      ...(includeDiagrams && typeof diagramCountOverride === 'number'
+        ? { diagramCountOverride }
+        : {}),
       authorName: safeAuthor,
       submittedBy: safeSubmittedBy,
       submittedTo: safeSubmittedTo,
@@ -195,8 +248,8 @@ export default function App() {
         stage: 'drafting',
         message:
           targetPages <= 8
-            ? `Drafting manuscript for ~${targetPages} pages...`
-            : `Planning multi-chapter outline for ~${targetPages} pages...`,
+            ? `Researching domain details & drafting manuscript for ~${targetPages} pages...`
+            : `Researching domain details & planning outline for ~${targetPages} pages...`,
       });
 
       const draftResp = await postPipelineStep<{
@@ -206,8 +259,9 @@ export default function App() {
         subtitle?: string;
         executiveSummary?: string;
         coverVisualConcept?: string;
+        designBlueprint?: DesignBlueprint;
         chapters?: PlannedChapterPayload[];
-        sections?: Array<{ heading: string; paragraphs: string[] }>;
+        sections?: DraftedSectionPayload[];
         plan?: OutlinePlanPayload;
         modelUsed?: string;
       }>('/api/documents/draft', baseRequest, controller.signal, 'Document drafting failed');
@@ -217,9 +271,9 @@ export default function App() {
       let docSubtitle = draftResp.subtitle || '';
       let docSummary = draftResp.executiveSummary || '';
       let coverConcept = draftResp.coverVisualConcept || docTitle;
+      let docDesignBlueprint: DesignBlueprint | undefined = draftResp.designBlueprint;
       let chaptersMeta: PlannedChapterPayload[] = draftResp.chapters ?? [];
-      let draftedSections: Array<{ heading: string; paragraphs: string[] }> =
-        draftResp.sections ?? [];
+      let draftedSections: DraftedSectionPayload[] = draftResp.sections ?? [];
 
       if (draftResp.mode === 'outline' && draftResp.plan) {
         const plan = draftResp.plan;
@@ -227,6 +281,7 @@ export default function App() {
         docSubtitle = plan.subtitle || docSubtitle;
         docSummary = plan.executiveSummary || docSummary;
         coverConcept = plan.coverVisualConcept || coverConcept;
+        docDesignBlueprint = plan.designBlueprint || docDesignBlueprint;
         chaptersMeta = plan.chapters;
 
         const batchSize = 5;
@@ -240,7 +295,7 @@ export default function App() {
             message: `Drafting chapter batch ${batchIndex} of ${totalBatches}...`,
           });
           const batchRes = await postPipelineStep<{
-            sections: Array<{ heading: string; paragraphs: string[] }>;
+            sections: DraftedSectionPayload[];
             modelUsed?: string;
           }>(
             '/api/documents/draft-batch',
@@ -345,6 +400,7 @@ export default function App() {
           title: docTitle,
           coverVisualConcept: coverConcept,
           theme,
+          designBlueprint: docDesignBlueprint,
           coverMode,
           uploadedCoverDataUrl: coverMode === 'upload' ? uploadedCoverDataUrl : undefined,
           diagramRequests,
@@ -403,6 +459,7 @@ export default function App() {
           targetPages,
           blueprint,
           theme,
+          designBlueprint: docDesignBlueprint,
           executiveSummary: finalSummary,
           sections: humanizedSections,
           coverDataUrl: coverRes.coverDataUrl,
@@ -426,6 +483,7 @@ export default function App() {
         tone,
         audience,
         theme,
+        designBlueprint: docDesignBlueprint,
         targetPages: draftResp.targetPages ?? targetPages,
         actualPdfPages: exportRes.actualPdfPages ?? exportRes.pageCount,
         executiveSummary: finalSummary,
@@ -496,38 +554,39 @@ export default function App() {
 
     // Re-compile via /api/documents/export if switching format or after inline section edits
     if (targetFormat !== result.format || isManuscriptEdited || existingCache) {
-      const exportRes = await fetch(apiUrl('/api/documents/export'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: result.title,
-          subtitle: result.subtitle,
-          authorName: result.authorName,
-          submittedBy: result.submittedBy,
-          submittedTo: result.submittedTo,
-          classGrade: result.classGrade,
-          subject: result.subject,
-          rollNumber: result.rollNumber,
-          submissionDate: result.submissionDate,
-          targetPages: result.targetPages,
-          blueprint: result.blueprint,
-          theme: result.theme,
-          executiveSummary: result.executiveSummary,
-          sections: result.sections,
-          coverDataUrl: result.coverDataUrl,
-          format: targetFormat,
-        }),
-      });
-      if (!exportRes.ok) {
-        throw new Error(await readApiErrorMessage(exportRes, 'Could not compile document export'));
-      }
-      const exportPayload = (await exportRes.json()) as {
+      const exportPayload = await apiFetchJson<{
         downloadUrl?: string;
         fileName?: string;
         fileSizeBytes?: number;
         fileBase64?: string;
         mimeType?: string;
-      };
+      }>(
+        '/api/documents/export',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: result.title,
+            subtitle: result.subtitle,
+            authorName: result.authorName,
+            submittedBy: result.submittedBy,
+            submittedTo: result.submittedTo,
+            classGrade: result.classGrade,
+            subject: result.subject,
+            rollNumber: result.rollNumber,
+            submissionDate: result.submissionDate,
+            targetPages: result.targetPages,
+            blueprint: result.blueprint,
+            theme: result.theme,
+            designBlueprint: result.designBlueprint,
+            executiveSummary: result.executiveSummary,
+            sections: result.sections,
+            coverDataUrl: result.coverDataUrl,
+            format: targetFormat,
+          }),
+        },
+        'Could not compile document export'
+      );
       if ((!exportPayload.downloadUrl && !exportPayload.fileBase64) || !exportPayload.fileName) {
         throw new Error('Could not compile document export.');
       }
@@ -548,7 +607,8 @@ export default function App() {
       blob = base64ToBlob(fileBase64, resolvedMime);
     } else {
       const fileRes = await fetch(apiUrl(downloadUrl));
-      if (!fileRes.ok) {
+      const fileContentType = (fileRes.headers.get('content-type') ?? '').toLowerCase();
+      if (!fileRes.ok || fileContentType.includes('text/html')) {
         throw new Error(await readApiErrorMessage(fileRes, 'Failed to download compiled file'));
       }
       blob = await fileRes.blob();
@@ -608,6 +668,7 @@ export default function App() {
               audience={audience}
               theme={theme}
               includeDiagrams={includeDiagrams}
+              diagramCountOverride={diagramCountOverride}
               authorName={authorName}
               submittedBy={submittedBy}
               submittedTo={submittedTo}
@@ -621,6 +682,8 @@ export default function App() {
               uploadedCoverName={uploadedCoverName}
               format={format}
               isGenerating={isGenerating}
+              isEnriching={isEnriching}
+              enrichError={enrichError}
               onTitleChange={setTitle}
               onDescriptionChange={setDescription}
               onTargetPagesChange={setTargetPages}
@@ -629,6 +692,7 @@ export default function App() {
               onAudienceChange={setAudience}
               onThemeChange={setTheme}
               onIncludeDiagramsChange={setIncludeDiagrams}
+              onDiagramCountOverrideChange={setDiagramCountOverride}
               onAuthorNameChange={setAuthorName}
               onSubmittedByChange={setSubmittedBy}
               onSubmittedToChange={setSubmittedTo}
@@ -643,6 +707,7 @@ export default function App() {
                 setUploadedCoverName(fileName);
               }}
               onFormatChange={setFormat}
+              onEnrichBrief={handleEnrichBrief}
               onSubmit={handleGenerate}
               onCancel={handleCancel}
             />

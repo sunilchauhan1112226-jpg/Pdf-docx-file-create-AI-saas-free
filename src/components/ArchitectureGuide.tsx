@@ -2,9 +2,9 @@ export function ArchitectureGuide() {
   const stages = [
     {
       step: '01',
-      title: 'Content generation',
+      title: 'Domain research & drafting',
       detail:
-        'Routes your project title and brief to Gemini 4 Hydrogen with structured JSON schema output to plan 5 to 6 grounded sections and a visual cover concept.',
+        'Synthesizes concrete mechanisms, benchmarks, and standards for your subject, then structures calibrated chapters, callout boxes, and comparison tables to fit your exact page target.',
     },
     {
       step: '02',
@@ -14,15 +14,15 @@ export function ArchitectureGuide() {
     },
     {
       step: '03',
-      title: 'Cover artwork & rasterization',
+      title: 'Cover artwork & multi-figures',
       detail:
-        'Either sanitizes and optimizes your uploaded PNG/JPEG/WebP image or generates bespoke editorial vector artwork rasterized cleanly to PNG via Sharp.',
+        'Generates a bespoke cover visual (or optimizes your upload) plus multiple domain-specific flowcharts, architecture diagrams, and data visuals rasterized cleanly to PNG via Sharp.',
     },
     {
       step: '04',
-      title: 'File compilation & cleanup',
+      title: 'Pre-layout compilation',
       detail:
-        'Typesets the formatted cover page and manuscript into .pdf (PDFKit) or .docx (docx), streams from a temporary UUID token, and unlinks temp files after delivery.',
+        'Typesets your chosen pre-layout preset into .pdf (PDFKit) or .docx (docx) with matching cover styling, tables, callouts, running headers, and automatic temp-file cleanup.',
     },
   ];
 
